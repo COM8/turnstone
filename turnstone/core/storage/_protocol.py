@@ -113,6 +113,8 @@ class ForkCloneExpectation:
     project_writable: bool
     destination_reservation_token: str
     source_reservation_token: str
+    source_required_node_id: str | None = None
+    node_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,6 +129,7 @@ class ForkCloneSnapshot:
     turns: tuple[Turn, ...]
     config: dict[str, str]
     project_id: str | None
+    required_node_id: str | None = None
 
 
 class OIDCIdentity(TypedDict):
@@ -148,10 +151,9 @@ class OIDCUserCredential(TypedDict):
     """Row shape for the per-(user, issuer) captured IdP refresh token.
 
     ``refresh_token_ct`` is a Fernet ciphertext blob (same envelope as
-    ``mcp_user_tokens``); the storage layer returns it verbatim and
-    ``MCPTokenStore`` handles encrypt/decrypt.  One row per user per
-    issuer — the single credential that ``auth_type='oauth_obo'`` MCP
-    servers redeem on demand (issue #551).
+    ``oauth_tokens``); the storage layer returns it verbatim and
+    ``TokenStore`` handles encrypt/decrypt. One row per user per issuer —
+    the credential that delegated MCP and model consumers redeem on demand.
     """
 
     user_id: str
@@ -171,16 +173,17 @@ class OIDCPendingState(TypedDict):
     created_at: str
 
 
-class MCPUserToken(TypedDict):
-    """Row shape returned by per-(user, MCP server) OAuth token lookups.
+class OAuthToken(TypedDict):
+    """Row shape returned by per-(user, token key) OAuth token lookups.
 
     ``access_token_ct`` and ``refresh_token_ct`` are Fernet ciphertext
-    blobs; the storage layer returns them verbatim and ``MCPTokenStore``
-    handles encrypt/decrypt.
+    blobs; the storage layer returns them verbatim and ``TokenStore``
+    handles encrypt/decrypt. ``token_key`` is an opaque identity, separate
+    from the audience/resource URL, used by both MCP grants and mint caches.
     """
 
     user_id: str
-    server_name: str
+    token_key: str
     access_token_ct: bytes
     refresh_token_ct: bytes | None
     expires_at: str | None
@@ -191,17 +194,17 @@ class MCPUserToken(TypedDict):
     last_refreshed: str | None
 
 
-class MCPUserTokenMetadataRow(TypedDict):
-    """Non-secret projection of ``mcp_user_tokens`` for the settings UI.
+class OAuthTokenMetadataRow(TypedDict):
+    """Non-secret projection of ``oauth_tokens`` for metadata consumers.
 
     Excludes ``access_token_ct`` and ``refresh_token_ct`` so the
     storage layer never materialises ciphertext for list queries that
-    only need metadata. ``MCPTokenStore.list_user_token_metadata``
-    re-types these rows as ``MCPUserTokenMetadata`` (same field shape).
+    only need metadata. ``TokenStore.list_user_token_metadata``
+    re-types these rows as ``UserTokenMetadata`` (same field shape).
     """
 
     user_id: str
-    server_name: str
+    token_key: str
     expires_at: str | None
     scopes: str | None
     as_issuer: str
@@ -1073,6 +1076,7 @@ class StorageBackend(Protocol):
         project_id: str | None = None,
         persona: str | None = None,
         fork_reservation_token: str = "",
+        required_node_id: str | None = None,
     ) -> bool:
         """Create a workstreams row and report whether it was inserted.
 
@@ -1080,7 +1084,9 @@ class StorageBackend(Protocol):
         reservation. An existing row returns ``False``; generated-ID callers
         may draw another ID while caller-selected IDs surface the collision.
         Hard deletion releases the ID for later reuse after removing the
-        workstream and its owned state in the same transaction.
+        workstream and its owned state in the same transaction, unless a
+        retained channel route still references it. Such references also
+        return ``False`` to prevent redirecting a channel into a new incarnation.
 
         ``kind`` accepts a ``WorkstreamKind`` member or its raw string value
         (``"interactive"`` / ``"coordinator"``); the storage edge validates
@@ -1554,9 +1560,21 @@ class StorageBackend(Protocol):
     # -- Channel routing -------------------------------------------------------
 
     def create_channel_route(
-        self, channel_type: str, channel_id: str, ws_id: str, node_id: str = ""
-    ) -> None:
-        """Map a channel/thread to a workstream. No-op if exists."""
+        self,
+        channel_type: str,
+        channel_id: str,
+        ws_id: str,
+        node_id: str = "",
+        *,
+        channel_user_id: str = "",
+    ) -> bool:
+        """Map a channel/thread and its external owner. Return whether inserted."""
+        ...
+
+    def replace_channel_route(
+        self, channel_type: str, channel_id: str, expected_ws_id: str, ws_id: str
+    ) -> bool:
+        """Atomically replace the expected workstream, preserving owner and creation time."""
         ...
 
     def get_channel_route(self, channel_type: str, channel_id: str) -> dict[str, str] | None:
@@ -1571,8 +1589,10 @@ class StorageBackend(Protocol):
         """List all routes for a channel type, ordered by created DESC."""
         ...
 
-    def delete_channel_route(self, channel_type: str, channel_id: str) -> bool:
-        """Remove a channel route. Returns True if existed."""
+    def delete_channel_route(
+        self, channel_type: str, channel_id: str, *, expected_ws_id: str | None = None
+    ) -> bool:
+        """Remove a route, optionally only if its workstream still matches. Return whether removed."""
         ...
 
     # -- Scheduled tasks -------------------------------------------------------
@@ -1596,11 +1616,13 @@ class StorageBackend(Protocol):
         notify_targets: str = "[]",
         persona: str = "",
         project_id: str = "",
+        timezone: str = "UTC",
     ) -> None:
         """Create a scheduled task. No-op if task_id already exists.
 
         ``persona`` (slug) and ``project_id`` are stamped onto the workstream
         each firing creates; empty = kind-default persona / no project.
+        ``timezone`` is the IANA zone a cron schedule is evaluated in.
         """
         ...
 
@@ -2656,7 +2678,7 @@ class StorageBackend(Protocol):
         """Delete an MCP server definition. Returns True if existed."""
         ...
 
-    # -- MCP OAuth: client-secret + per-(user, server) tokens ------------------
+    # -- MCP OAuth client secret ---------------------------------------------
     #
     # ``oauth_client_secret_ct`` is intentionally absent from
     # ``MCP_SERVER_MUTABLE`` (see ``_utils.py``).  It has its own dedicated
@@ -2671,10 +2693,12 @@ class StorageBackend(Protocol):
         """
         ...
 
-    def create_mcp_user_token(
+    # -- Shared OAuth tokens -------------------------------------------------
+
+    def create_oauth_token(
         self,
         user_id: str,
-        server_name: str,
+        token_key: str,
         *,
         access_token_ct: bytes,
         refresh_token_ct: bytes | None,
@@ -2683,17 +2707,17 @@ class StorageBackend(Protocol):
         as_issuer: str,
         audience: str,
     ) -> None:
-        """Insert a new per-(user, server) token row. No-op on conflict."""
+        """Insert a new per-(user, token key) token row. No-op on conflict."""
         ...
 
-    def get_mcp_user_token(self, user_id: str, server_name: str) -> MCPUserToken | None:
-        """Return the per-(user, server) token row or None."""
+    def get_oauth_token(self, user_id: str, token_key: str) -> OAuthToken | None:
+        """Return the per-(user, token key) token row or None."""
         ...
 
-    def update_mcp_user_token_after_refresh(
+    def update_oauth_token_after_refresh(
         self,
         user_id: str,
-        server_name: str,
+        token_key: str,
         *,
         access_token_ct: bytes,
         refresh_token_ct: bytes | None,
@@ -2707,21 +2731,32 @@ class StorageBackend(Protocol):
         """
         ...
 
-    def delete_mcp_user_token(self, user_id: str, server_name: str) -> bool:
-        """Delete the per-(user, server) token row. Returns True if existed."""
+    def delete_oauth_token(self, user_id: str, token_key: str) -> bool:
+        """Delete the per-(user, token key) token row. Returns True if existed."""
         ...
 
-    def list_mcp_user_token_metadata_by_user(self, user_id: str) -> list[MCPUserTokenMetadataRow]:
+    def list_oauth_token_metadata_by_user(self, user_id: str) -> list[OAuthTokenMetadataRow]:
         """Return non-secret metadata for every token row owned by ``user_id``,
         ordered by ``created`` ASC.
 
         Empty list when the user has no rows. Ciphertext columns are
         intentionally NOT loaded — the projection runs at the SQL boundary
         so the LargeBinary blobs never cross the wire for the list-view
-        path. ``MCPTokenStore`` re-types the rows as
-        ``MCPUserTokenMetadata`` (same field shape) for the settings UI.
+        path. ``TokenStore`` re-types the rows as
+        ``UserTokenMetadata`` (same field shape).
         """
         ...
+
+    def delete_oauth_tokens_by_key(self, token_key: str) -> int:
+        """Delete all users' token rows for an opaque key; return the row count.
+
+        Does not touch captured OIDC credentials, pending authorization
+        states, or pending consent. Model lifecycle purges use this helper;
+        MCP lifecycle uses its transactional composed purge below.
+        """
+        ...
+
+    # -- MCP-specific token queries and lifecycle ----------------------------
 
     def list_mcp_user_token_reconcile_targets(self) -> list[tuple[str, str, str | None]]:
         """Return ``(user_id, server_name, last_exercised_iso)`` for every MCP
@@ -2749,11 +2784,10 @@ class StorageBackend(Protocol):
         server with the same ``name``. Returns the total number of rows
         deleted across both tables.
 
-        Both ``mcp_user_tokens`` and ``mcp_oauth_pending`` are keyed on
-        the mutable ``server_name`` rather than the immutable
-        ``server_id``; until those tables migrate to a server_id FK with
-        ON DELETE CASCADE (a future schema migration), explicit purge on
-        rename/delete is the only safe path.
+        MCP uses the mutable server name as ``oauth_tokens.token_key``
+        and ``mcp_oauth_pending.server_name``, so rename/delete must purge
+        both in one transaction. The separate ``mcp_pending_consent``
+        table is untouched.
         """
         ...
 

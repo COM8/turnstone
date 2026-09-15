@@ -46,22 +46,25 @@ import os
 import sys
 import tempfile
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
-import httpx
+from turnstone.core.oauth.context import OAuthContext, oauth_context
+from turnstone.core.oauth.runtime import OAuthRuntime, shutdown_oauth_runtime
+
+if TYPE_CHECKING:
+    import httpx
 
 # Reuse the verified interactive-login machinery from the wire spike.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from entra_diagnostics import failure_summary, report_source  # noqa: E402
 from entra_spike import interactive_login, jwt_claims_unverified, redact  # noqa: E402
 
-from turnstone.core.mcp_crypto import (  # noqa: E402
-    MCPTokenCipher,
-    MCPTokenCipherConfig,
-    MCPTokenStore,
-)
-from turnstone.core.mcp_oauth import get_obo_access_token_classified  # noqa: E402
-from turnstone.core.oidc import OIDCConfig  # noqa: E402
+from turnstone.core.mcp_crypto import MCPTokenStore
+from turnstone.core.mcp_oauth import get_obo_access_token_classified
+from turnstone.core.oauth.http import json_http_client
+from turnstone.core.oauth.oidc import OIDCConfig  # noqa: E402
 from turnstone.core.storage._sqlite import SQLiteBackend  # noqa: E402
+from turnstone.core.token_store.crypto import TokenCipher, TokenCipherConfig
 
 USER = "e2e-user"
 RESULTS: list[tuple[str, str]] = []
@@ -92,25 +95,44 @@ class _CountingClient:
         self._inner = inner
         self.posts = 0
 
+    @property
+    def is_closed(self) -> bool:
+        return self._inner.is_closed
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
     async def post(self, *args: Any, **kwargs: Any) -> httpx.Response:
         self.posts += 1
-        return await self._inner.post(*args, **kwargs)
+        try:
+            response = await self._inner.post(*args, **kwargs)
+        except Exception as exc:
+            print(f"[HTTP] token request {self.posts}: exception={type(exc).__name__}")
+            raise
+        if response.status_code != 200:
+            try:
+                body = response.json()
+            except ValueError:
+                body = None
+            print(
+                f"[HTTP] token request {self.posts}: {failure_summary(response.status_code, body)}"
+            )
+        return response
 
 
 def _make_app_state(
     storage: SQLiteBackend,
     store: MCPTokenStore,
     oidc_config: OIDCConfig,
-    http_client: _CountingClient,
 ) -> SimpleNamespace:
-    return SimpleNamespace(
-        auth_storage=storage,
-        mcp_token_store=store,
-        oidc_config=oidc_config,
-        obo_http_client=http_client,
-        mcp_oauth_refresh_locks={},
-        mcp_oauth_refresh_backoff={},
+    context = OAuthContext(storage=storage, token_store=store, oidc_config=oidc_config)
+    runtime = OAuthRuntime(
+        context,
+        client_factory=lambda: cast("httpx.AsyncClient", _CountingClient(json_http_client(20.0))),
     )
+    context.runtime = runtime
+    runtime.start()
+    return SimpleNamespace(auth_storage=storage, oauth_context=context)
 
 
 def _seed_obo_server(storage: SQLiteBackend, name: str, audience: str) -> None:
@@ -138,7 +160,7 @@ async def _run(cfg: dict[str, str], refresh_token: str) -> None:
     from cryptography.fernet import Fernet
 
     raw = base64.urlsafe_b64decode(Fernet.generate_key())
-    store = MCPTokenStore(storage, MCPTokenCipher(MCPTokenCipherConfig(keys=(raw,))), node_id="e2e")
+    store = MCPTokenStore(storage, TokenCipher(TokenCipherConfig(keys=(raw,))), node_id="e2e")
     oidc_config = OIDCConfig(
         enabled=True,
         issuer=issuer,
@@ -163,17 +185,20 @@ async def _run(cfg: dict[str, str], refresh_token: str) -> None:
     if aud_c:
         _seed_obo_server(storage, "e2e-c", aud_c)
 
-    inner = httpx.AsyncClient(timeout=20.0)
-    client = _CountingClient(inner)
-    app_state = _make_app_state(storage, store, oidc_config, client)
+    # The production client factory, so the run proves the wire posture the
+    # console and nodes actually use (JSON-preferring Accept) against live Entra.
+    app_state = _make_app_state(storage, store, oidc_config)
+    client = oauth_context(app_state).http_client
     try:
+        if not isinstance(client, _CountingClient):
+            raise RuntimeError("The OAuth runtime did not initialize its HTTP client")
         # E1 — real mint for audience A.
         r = await get_obo_access_token_classified(
             app_state=app_state, user_id=USER, server_name="e2e-a"
         )
         if r.kind == "token" and r.token:
             ok, aud = aud_matches(r.token, aud_a)
-            row = storage.get_mcp_user_token(USER, "e2e-a")
+            row = storage.get_oauth_token(USER, "e2e-a")
             cache_ok = (
                 row is not None and row["refresh_token_ct"] is None and bool(row["expires_at"])
             )
@@ -182,7 +207,10 @@ async def _run(cfg: dict[str, str], refresh_token: str) -> None:
                 f"E1 mint A: kind=token aud={aud} want={aud_a} cache_row_refreshless={cache_ok}",
             )
         else:
-            record("FAILED", f"E1 mint A: kind={r.kind} (expected token)")
+            record(
+                "FAILED",
+                f"E1 mint A: kind={r.kind} (expected token); token_requests={client.posts}",
+            )
             return
 
         # E2 — cache hit issues zero Entra calls.
@@ -250,7 +278,8 @@ async def _run(cfg: dict[str, str], refresh_token: str) -> None:
             f"E7 flush→re-mint: kind={r7.kind} entra_calls={client.posts - posts_before} (want >=1)",
         )
     finally:
-        await inner.aclose()
+        await asyncio.to_thread(shutdown_oauth_runtime, app_state)
+        storage.close()
 
 
 def main() -> int:
@@ -267,6 +296,8 @@ def main() -> int:
         print(f"Missing env: {', '.join(missing)} — did you `source scripts/obo-e2e/.env`?")
         return 2
 
+    report_source(__file__)
+    print(f"[SOURCE] mint implementation: {get_obo_access_token_classified.__code__.co_filename}")
     print("Signing in to Entra (this is the login the feature captures)...")
     tokens = interactive_login(cfg)
     refresh_token = tokens.get("refresh_token")

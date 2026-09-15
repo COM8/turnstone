@@ -32,12 +32,14 @@ from turnstone.core.auth import (
     handle_oidc_authorize,
     handle_oidc_callback,
 )
-from turnstone.core.oidc import OIDCConfig, OIDCError, OIDCKeyNotFoundError
-from turnstone.core.storage._sqlite import SQLiteBackend
+from turnstone.core.oauth.context import oauth_context
+from turnstone.core.oauth.oidc import OIDCConfig, OIDCError, OIDCKeyNotFoundError
 
 if TYPE_CHECKING:
     from starlette.requests import Request
     from starlette.responses import Response
+
+    from turnstone.core.storage._sqlite import SQLiteBackend
 
 # ---------------------------------------------------------------------------
 # Thin handler wrappers — match the pattern used in server.py / console
@@ -81,10 +83,13 @@ class _InjectAuthMiddleware(BaseHTTPMiddleware):
 
 
 @pytest.fixture
-def storage(tmp_path: Any) -> SQLiteBackend:
+def storage(tmp_path: Any, sqlite_backend_factory) -> SQLiteBackend:
     """Fresh SQLite backend with a seeded admin user."""
-    backend = SQLiteBackend(str(tmp_path / "test.db"))
+    backend = sqlite_backend_factory(str(tmp_path / "test.db"))
     backend.create_user("test-admin", "testadmin", "Test Admin", "hash")
+    for role, permissions in (("admin", "read,write,approve"), ("viewer", "read")):
+        backend.create_role("builtin-" + role, role, role, permissions, True)
+    backend.assign_role("test-admin", "builtin-admin")
     return backend
 
 
@@ -107,7 +112,7 @@ def authorize_client(storage: SQLiteBackend, oidc_config: OIDCConfig) -> TestCli
             ),
         ],
     )
-    app.state.oidc_config = oidc_config
+    oauth_context(app.state).oidc_config = oidc_config
     app.state.auth_storage = storage
     app.state.jwt_secret = "test-jwt-secret-key-padded-32b!!"
     app.state.jwks_data = {"keys": []}
@@ -185,7 +190,7 @@ class TestOIDCAuthorize:
         app = Starlette(
             routes=[Mount("/v1", routes=[Route("/api/auth/oidc/authorize", _oidc_authorize)])]
         )
-        app.state.oidc_config = _make_oidc_config(enabled=False)
+        oauth_context(app.state).oidc_config = _make_oidc_config(enabled=False)
         app.state.auth_storage = storage
         client = TestClient(app, raise_server_exceptions=False)
         resp = client.get("/v1/api/auth/oidc/authorize")
@@ -201,7 +206,9 @@ class TestOIDCAuthorize:
         app = Starlette(
             routes=[Mount("/v1", routes=[Route("/api/auth/oidc/authorize", _oidc_authorize)])]
         )
-        app.state.oidc_config = _make_oidc_config(enabled=False, discovery_retryable=True)
+        oauth_context(app.state).oidc_config = _make_oidc_config(
+            enabled=False, discovery_retryable=True
+        )
         app.state.auth_storage = storage
         client = TestClient(app, raise_server_exceptions=False)
         with patch("turnstone.core.auth.maybe_rediscover_oidc", new=AsyncMock()) as heal:
@@ -212,19 +219,19 @@ class TestOIDCAuthorize:
         app = Starlette(
             routes=[Mount("/v1", routes=[Route("/api/auth/oidc/authorize", _oidc_authorize)])]
         )
-        app.state.oidc_config = _make_oidc_config()
+        oauth_context(app.state).oidc_config = _make_oidc_config()
         app.state.login_limiter = None
         # No auth_storage
         client = TestClient(app, raise_server_exceptions=False)
         resp = client.get("/v1/api/auth/oidc/authorize")
         assert resp.status_code == 503
 
-    def test_no_users_returns_403(self, tmp_path: Any) -> None:
-        backend = SQLiteBackend(str(tmp_path / "empty.db"))
+    def test_no_users_returns_403(self, tmp_path: Any, sqlite_backend_factory) -> None:
+        backend = sqlite_backend_factory(str(tmp_path / "empty.db"))
         app = Starlette(
             routes=[Mount("/v1", routes=[Route("/api/auth/oidc/authorize", _oidc_authorize)])]
         )
-        app.state.oidc_config = _make_oidc_config()
+        oauth_context(app.state).oidc_config = _make_oidc_config()
         app.state.auth_storage = backend
         app.state.login_limiter = None
         client = TestClient(app, raise_server_exceptions=False)
@@ -254,7 +261,7 @@ class TestOIDCAuthorize:
         app = Starlette(
             routes=[Mount("/v1", routes=[Route("/api/auth/oidc/authorize", _oidc_authorize)])]
         )
-        app.state.oidc_config = _make_oidc_config()
+        oauth_context(app.state).oidc_config = _make_oidc_config()
         app.state.auth_storage = storage
         limiter = LoginRateLimiter(max_attempts=1, window_seconds=300)
         # Exhaust the rate limit
@@ -507,14 +514,15 @@ class TestOIDCCallback:
         mock_validate: Any,
         mock_provision: Any,
         tmp_path: Any,
+        sqlite_backend_factory,
     ) -> None:
         """When OIDC succeeds but no users exist (edge case), redirect with setup error."""
         # Use a fresh empty-user storage
-        backend = SQLiteBackend(str(tmp_path / "empty.db"))
+        backend = sqlite_backend_factory(str(tmp_path / "empty.db"))
         app = Starlette(
             routes=[Mount("/v1", routes=[Route("/api/auth/oidc/callback", _oidc_callback)])]
         )
-        app.state.oidc_config = _make_oidc_config()
+        oauth_context(app.state).oidc_config = _make_oidc_config()
         app.state.auth_storage = backend
         app.state.jwt_secret = "test-jwt-secret-key-padded-32b!!"
         app.state.jwks_data = {"keys": []}
@@ -538,7 +546,7 @@ class TestOIDCCallback:
         app = Starlette(
             routes=[Mount("/v1", routes=[Route("/api/auth/oidc/callback", _oidc_callback)])]
         )
-        app.state.oidc_config = _make_oidc_config()
+        oauth_context(app.state).oidc_config = _make_oidc_config()
         app.state.auth_storage = storage
         app.state.jwt_secret = "test-jwt-secret-key-padded-32b!!"
         app.state.jwks_data = {"keys": []}
@@ -674,7 +682,7 @@ class TestOIDCCallback:
         app = Starlette(
             routes=[Mount("/v1", routes=[Route("/api/auth/oidc/callback", _console_callback)])]
         )
-        app.state.oidc_config = _make_oidc_config()
+        oauth_context(app.state).oidc_config = _make_oidc_config()
         app.state.auth_storage = storage
         app.state.jwt_secret = jwt_secret
         app.state.jwks_data = {"keys": []}
@@ -773,13 +781,13 @@ class TestOIDCCallbackCapture:
                 Mount("/v1", routes=[Route("/api/auth/oidc/callback", _oidc_callback)]),
             ],
         )
-        app.state.oidc_config = cfg
+        oauth_context(app.state).oidc_config = cfg
         app.state.auth_storage = storage
         app.state.jwt_secret = "test-jwt-secret-key-padded-32b!!"
         app.state.jwks_data = {"keys": []}
         app.state.login_limiter = None
         store = MCPTokenStore(storage, make_mcp_token_cipher()) if with_store else None
-        app.state.mcp_token_store = store
+        oauth_context(app.state).token_store = store
         return TestClient(app, raise_server_exceptions=False), store, cfg
 
     def _login(
@@ -1122,8 +1130,10 @@ class TestAdminOIDCIdentities:
         credential AND purge the user's already-minted oauth_obo cache rows —
         deleting only the credential leaves live cached bearers authorizing
         dispatch until TTL. The response/audit report what was actually cut."""
+        from tests._oidc_test_helpers import make_oidc_config
         from tests.conftest import make_mcp_token_cipher
         from turnstone.core.mcp_crypto import MCPTokenStore
+        from turnstone.core.model_oauth import OAuthModelTokenClient
 
         issuer = "https://idp.example.com"
         store = MCPTokenStore(storage, make_mcp_token_cipher(), node_id="test")
@@ -1143,8 +1153,14 @@ class TestAdminOIDCIdentities:
             middleware=[Middleware(_InjectAuthMiddleware)],
         )
         app.state.auth_storage = storage
-        app.state.mcp_token_store = store
-        app.state.mcp_client = MagicMock()
+        oauth_context(app.state).token_store = store
+        context = oauth_context(app.state)
+        context.oidc_config = make_oidc_config(issuer=issuer)
+        model_client = OAuthModelTokenClient(context)
+        model_client.invalidate_model_mint_memo_sync = MagicMock(
+            wraps=model_client.invalidate_model_mint_memo_sync
+        )
+        app.state.model_token_client = model_client
         app.state.collector = MagicMock()
         app.state.collector.get_all_nodes.return_value = [
             {"node_id": "node-1", "server_url": "https://node-1.example"}
@@ -1198,6 +1214,19 @@ class TestAdminOIDCIdentities:
             audience="api://model-a",
         )
 
+        # Populate the real OAuth-loop memo through both public model bridges.
+        assert (
+            model_client.mint_model_obo_token_sync(
+                user_id="user-x", alias="api://model-a", audience="api://model-a"
+            )
+            == "model-at"
+        )
+        assert (
+            model_client.mint_app_token_sync(alias="api://model-a", audience="api://model-a")
+            == "app-at"
+        )
+        assert len(context.token_memo) == 2
+
         resp = client.delete(f"/v1/api/admin/oidc-identities?issuer={issuer}&subject=sub-1")
         assert resp.status_code == 200, resp.text
         body = resp.json()
@@ -1205,12 +1234,19 @@ class TestAdminOIDCIdentities:
         assert body["obo_cache_rows_purged"] == 2
         # Credential gone → no future mints; cache row gone → no live cached bearer.
         assert store.get_oidc_credential("user-x", issuer) is None
-        assert storage.get_mcp_user_token("user-x", "obo-srv") is None
-        assert storage.get_mcp_user_token("user-x", "__model_obo__:api://model-a") is None
-        assert storage.get_mcp_user_token("__app__", "__model_app__:api://model-a") is not None
-        app.state.mcp_client.invalidate_model_mint_memo_sync.assert_called_once_with(
+        assert storage.get_oauth_token("user-x", "obo-srv") is None
+        assert storage.get_oauth_token("user-x", "__model_obo__:api://model-a") is None
+        assert storage.get_oauth_token("__app__", "__model_app__:api://model-a") is not None
+        app.state.model_token_client.invalidate_model_mint_memo_sync.assert_called_once_with(
             user_id="user-x",
             server_prefix="__model_obo__:",
+        )
+        assert set(context.token_memo) == {("__app__", "__model_app__:api://model-a")}
+        assert (
+            model_client.mint_model_obo_token_sync(
+                user_id="user-x", alias="api://model-a", audience="api://model-a"
+            )
+            is None
         )
         app.state.proxy_client.post.assert_awaited_once_with(
             "https://node-1.example/v1/api/_internal/model-auth-cache-invalidate",
@@ -1239,3 +1275,51 @@ class TestAdminOIDCIdentities:
         # Missing both
         resp = admin_client.delete("/v1/api/admin/oidc-identities")
         assert resp.status_code == 400
+
+
+@pytest.mark.parametrize("failure", [None, "empty", "unavailable"])
+def test_oidc_session_requires_current_permissions_after_explicit_provisioning(
+    authorize_client: TestClient,
+    storage: SQLiteBackend,
+    oidc_config: OIDCConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str | None,
+) -> None:
+    if failure == "empty":
+        storage.set_role_overrides("builtin-viewer", set(), {"read"})
+    elif failure == "unavailable":
+
+        def unavailable(_user: str) -> set[str]:
+            raise RuntimeError("private permission database diagnostic")
+
+        monkeypatch.setattr(storage, "get_user_permissions", unavailable)
+    claims = {"sub": "session-authority-user", "email": "oidc@example.com", "name": "OIDC Reader"}
+    storage.create_oidc_pending_state("authority-state", "nonce", "verifier", "test-audience")
+    with (
+        patch(
+            "turnstone.core.auth.exchange_code", new=AsyncMock(return_value={"id_token": "test"})
+        ),
+        patch("turnstone.core.auth.validate_id_token", return_value=claims),
+    ):
+        response = authorize_client.get(
+            "/v1/api/auth/oidc/callback?code=test&state=authority-state", follow_redirects=False
+        )
+        if failure:
+            assert response.status_code == (403 if failure == "empty" else 503)
+            assert "set-cookie" not in response.headers
+            assert "private permission" not in response.text
+            return
+        assert response.status_code == 302
+        assert "oidc_success=1" in response.headers["location"]
+        identity = storage.get_oidc_identity(oidc_config.issuer, claims["sub"])
+        assert identity is not None
+        user_id = identity["user_id"]
+        assert storage.get_user_permissions(user_id) == {"read"}
+        # Existing OIDC policy explicitly re-provisions viewer when all roles are removed.
+        storage.unassign_role(user_id, "builtin-viewer")
+        storage.create_oidc_pending_state("return-state", "nonce", "verifier", "test-audience")
+        returning = authorize_client.get(
+            "/v1/api/auth/oidc/callback?code=test&state=return-state", follow_redirects=False
+        )
+        assert returning.status_code == 302
+        assert storage.get_user_permissions(user_id) == {"read"}

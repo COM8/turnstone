@@ -1,4 +1,4 @@
-"""Tests for turnstone.core.oidc — OIDC authentication support."""
+"""Tests for shared OAuth/OIDC protocol code and core.oidc account integration."""
 
 from __future__ import annotations
 
@@ -17,23 +17,22 @@ import jwt as pyjwt
 import pytest
 
 from tests.conftest import make_oidc_test_config as _make_config
-from turnstone.core.oidc import (
+from turnstone.core.oauth.context import OAuthContext, oauth_context
+from turnstone.core.oauth.oidc import (
     OIDCError,
     OIDCKeyNotFoundError,
-    _ensure_default_role,
     _sanitize_log_text,
-    apply_role_mapping,
     build_authorize_url,
     discover_oidc,
     exchange_code,
     generate_pkce_verifier,
     initialize_oidc_state,
     load_oidc_config,
-    provision_oidc_user,
     validate_discovered_endpoint,
     validate_id_token,
     validate_issuer_url,
 )
+from turnstone.core.oidc import _ensure_default_role, apply_role_mapping, provision_oidc_user
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -1562,7 +1561,7 @@ class TestFetchJWKS:
 
     def test_fetch_jwks_non_200_raises(self):
         """Non-2xx response (raise_for_status fires) -> OIDCError."""
-        from turnstone.core.oidc import fetch_jwks
+        from turnstone.core.oauth.oidc import fetch_jwks
 
         mock_response = MagicMock()
         mock_response.raise_for_status.side_effect = httpx.HTTPStatusError(
@@ -1584,7 +1583,7 @@ class TestFetchJWKS:
 
     def test_fetch_jwks_non_dict_body_raises(self):
         """Body decoded as a list rather than a JSON object -> OIDCError."""
-        from turnstone.core.oidc import fetch_jwks
+        from turnstone.core.oauth.oidc import fetch_jwks
 
         mock_response = MagicMock()
         mock_response.json.return_value = [1, 2, 3]
@@ -1605,7 +1604,7 @@ class TestFetchJWKS:
 
     def test_fetch_jwks_dict_missing_keys_raises(self):
         """Body is a dict but lacks the ``keys`` array -> OIDCError."""
-        from turnstone.core.oidc import fetch_jwks
+        from turnstone.core.oauth.oidc import fetch_jwks
 
         mock_response = MagicMock()
         mock_response.json.return_value = {"not_keys": []}
@@ -1626,7 +1625,7 @@ class TestFetchJWKS:
 
     def test_fetch_jwks_keys_not_a_list_raises(self):
         """``keys`` present but not a list -> OIDCError (not iterable type)."""
-        from turnstone.core.oidc import fetch_jwks
+        from turnstone.core.oauth.oidc import fetch_jwks
 
         mock_response = MagicMock()
         mock_response.json.return_value = {"keys": "definitely-not-a-list"}
@@ -1647,7 +1646,7 @@ class TestFetchJWKS:
 
     def test_fetch_jwks_network_error_raises(self):
         """``httpx.RequestError`` from the transport -> OIDCError."""
-        from turnstone.core.oidc import fetch_jwks
+        from turnstone.core.oauth.oidc import fetch_jwks
 
         async def _get(_url):
             raise httpx.ConnectError("connection refused")
@@ -2581,7 +2580,7 @@ class TestRuntimeRediscovery:
             jwks_uri="",
         )
         cfg = dataclasses.replace(cfg, discovery_retryable=True)
-        return SimpleNamespace(oidc_config=cfg)
+        return SimpleNamespace(oauth_context=OAuthContext(oidc_config=cfg))
 
     def test_rediscover_swaps_enabled_config_on_success(self):
         """Drives the REAL discover_oidc through a mocked HTTP discovery GET
@@ -2591,7 +2590,7 @@ class TestRuntimeRediscovery:
         or the recovered config never installs. An earlier version of this test
         mocked discover_oidc to return enabled=True and so masked exactly that
         dead-code bug."""
-        from turnstone.core.oidc import maybe_rediscover_oidc
+        from turnstone.core.oauth.oidc import maybe_rediscover_oidc
 
         state = self._disabled_retryable_state()  # issuer=https://idp.example.com
         discovery_doc = {
@@ -2615,10 +2614,10 @@ class TestRuntimeRediscovery:
         asyncio.run(_run())
 
         # The real discover_oidc succeeded and the recovered config was installed.
-        assert state.oidc_config.enabled is True
-        assert state.oidc_config.token_endpoint == "https://idp.example.com/token"
+        assert oauth_context(state).oidc_config.enabled is True
+        assert oauth_context(state).oidc_config.token_endpoint == "https://idp.example.com/token"
         # The healed config no longer advertises a retryable failure.
-        assert state.oidc_config.discovery_retryable is False
+        assert oauth_context(state).oidc_config.discovery_retryable is False
 
     def test_rediscover_latches_terminal_on_config_error_and_stops_probing(self):
         """Review finding: probing with enabled forced True carries the
@@ -2628,7 +2627,7 @@ class TestRuntimeRediscovery:
         SSRF/same-origin) re-probes every cooldown window forever. Drives the
         real discover_oidc: the discovered token_endpoint is on a foreign host,
         so validation rejects it as a config error."""
-        from turnstone.core.oidc import maybe_rediscover_oidc
+        from turnstone.core.oauth.oidc import maybe_rediscover_oidc
 
         state = self._disabled_retryable_state()  # issuer=https://idp.example.com
         bad_doc = {
@@ -2658,50 +2657,52 @@ class TestRuntimeRediscovery:
                 await maybe_rediscover_oidc(state)
                 # Force the cooldown open — but the config is now terminal, so
                 # the retryable guard should short-circuit before any probe.
-                state.oidc_rediscover_last = None
+                oauth_context(state).rediscover_last = None
                 await maybe_rediscover_oidc(state)
 
         asyncio.run(_run())
 
         # Still disabled, but LATCHED terminal (not retryable) — one probe only.
-        assert state.oidc_config.enabled is False
-        assert state.oidc_config.discovery_retryable is False
+        assert oauth_context(state).oidc_config.enabled is False
+        assert oauth_context(state).oidc_config.discovery_retryable is False
         assert probes["n"] == 1
 
     def test_rediscover_cooldown_gates_repeat_probes(self):
-        from turnstone.core.oidc import maybe_rediscover_oidc
+        from turnstone.core.oauth.oidc import maybe_rediscover_oidc
 
         state = self._disabled_retryable_state()
-        still_down = state.oidc_config  # discover keeps returning disabled
+        still_down = oauth_context(state).oidc_config  # discover keeps returning disabled
         with patch(
-            "turnstone.core.oidc.discover_oidc", new=AsyncMock(return_value=still_down)
+            "turnstone.core.oauth.oidc.discover_oidc", new=AsyncMock(return_value=still_down)
         ) as disc:
             asyncio.run(maybe_rediscover_oidc(state))
             asyncio.run(maybe_rediscover_oidc(state))
             asyncio.run(maybe_rediscover_oidc(state))
         # One IdP probe per cooldown window, however many callers ask.
         disc.assert_awaited_once()
-        assert state.oidc_config.enabled is False
+        assert oauth_context(state).oidc_config.enabled is False
 
     def test_rediscover_noop_when_not_retryable_or_enabled(self):
-        from turnstone.core.oidc import maybe_rediscover_oidc
+        from turnstone.core.oauth.oidc import maybe_rediscover_oidc
 
         # Operator-disabled (retryable False): never probes.
         state = SimpleNamespace(
-            oidc_config=_make_config(
-                enabled=False,
-                authorization_endpoint="",
-                token_endpoint="",
-                userinfo_endpoint="",
-                jwks_uri="",
+            oauth_context=OAuthContext(
+                oidc_config=_make_config(
+                    enabled=False,
+                    authorization_endpoint="",
+                    token_endpoint="",
+                    userinfo_endpoint="",
+                    jwks_uri="",
+                )
             )
         )
-        with patch("turnstone.core.oidc.discover_oidc", new=AsyncMock()) as disc:
+        with patch("turnstone.core.oauth.oidc.discover_oidc", new=AsyncMock()) as disc:
             asyncio.run(maybe_rediscover_oidc(state))
         disc.assert_not_awaited()
         # Already enabled: never probes.
-        state2 = SimpleNamespace(oidc_config=_make_config(enabled=True))
-        with patch("turnstone.core.oidc.discover_oidc", new=AsyncMock()) as disc2:
+        state2 = SimpleNamespace(oauth_context=OAuthContext(oidc_config=_make_config(enabled=True)))
+        with patch("turnstone.core.oauth.oidc.discover_oidc", new=AsyncMock()) as disc2:
             asyncio.run(maybe_rediscover_oidc(state2))
         disc2.assert_not_awaited()
 
@@ -2715,11 +2716,13 @@ class TestInitializeOIDCState:
     def test_initialize_skips_when_disabled(self):
         """Disabled config: jwks_data set to None, oidc_config unchanged."""
         cfg = _make_config(enabled=False)
-        state = types.SimpleNamespace(oidc_config=cfg, jwks_data="stale")
+        state = types.SimpleNamespace(
+            jwks_data="stale", oauth_context=OAuthContext(oidc_config=cfg)
+        )
 
         asyncio.run(initialize_oidc_state(state))
 
-        assert state.oidc_config is cfg
+        assert oauth_context(state).oidc_config is cfg
         assert state.jwks_data is None
 
     def test_initialize_disables_on_discovery_exception(self):
@@ -2729,15 +2732,15 @@ class TestInitializeOIDCState:
             token_endpoint="",
             jwks_uri="",
         )
-        state = types.SimpleNamespace(oidc_config=cfg, jwks_data=None)
+        state = types.SimpleNamespace(jwks_data=None, oauth_context=OAuthContext(oidc_config=cfg))
 
         async def _boom(_cfg):
             raise RuntimeError("boom")
 
-        with patch("turnstone.core.oidc.discover_oidc", side_effect=_boom):
+        with patch("turnstone.core.oauth.oidc.discover_oidc", side_effect=_boom):
             asyncio.run(initialize_oidc_state(state))
 
-        assert state.oidc_config.enabled is False
+        assert oauth_context(state).oidc_config.enabled is False
         assert state.jwks_data is None
 
     def test_initialize_disables_on_discovery_returning_disabled(self):
@@ -2747,24 +2750,24 @@ class TestInitializeOIDCState:
             token_endpoint="",
             jwks_uri="",
         )
-        state = types.SimpleNamespace(oidc_config=cfg, jwks_data=None)
+        state = types.SimpleNamespace(jwks_data=None, oauth_context=OAuthContext(oidc_config=cfg))
 
         disabled_cfg = dataclasses.replace(cfg, enabled=False)
 
         async def _disabled(_cfg, *, client=None):
             return disabled_cfg
 
-        with patch("turnstone.core.oidc.discover_oidc", side_effect=_disabled):
+        with patch("turnstone.core.oauth.oidc.discover_oidc", side_effect=_disabled):
             asyncio.run(initialize_oidc_state(state))
 
-        assert state.oidc_config is disabled_cfg
-        assert state.oidc_config.enabled is False
+        assert oauth_context(state).oidc_config is disabled_cfg
+        assert oauth_context(state).oidc_config.enabled is False
         assert state.jwks_data is None
 
     def test_initialize_disables_when_redirect_base_unset(self, caplog):
         """Discovery succeeds but redirect_base is empty -> disable + log error."""
         cfg = _make_config(redirect_base="")
-        state = types.SimpleNamespace(oidc_config=cfg, jwks_data=None)
+        state = types.SimpleNamespace(jwks_data=None, oauth_context=OAuthContext(oidc_config=cfg))
 
         async def _ok(c, *, client=None):
             return c
@@ -2773,20 +2776,20 @@ class TestInitializeOIDCState:
             raise AssertionError("fetch_jwks must not be called when redirect_base is empty")
 
         with (
-            patch("turnstone.core.oidc.discover_oidc", side_effect=_ok),
-            patch("turnstone.core.oidc.fetch_jwks", side_effect=_jwks_unexpected),
-            caplog.at_level("ERROR", logger="turnstone.core.oidc"),
+            patch("turnstone.core.oauth.oidc.discover_oidc", side_effect=_ok),
+            patch("turnstone.core.oauth.oidc.fetch_jwks", side_effect=_jwks_unexpected),
+            caplog.at_level("ERROR", logger="turnstone.core.oauth.oidc"),
         ):
             asyncio.run(initialize_oidc_state(state))
 
-        assert state.oidc_config.enabled is False
+        assert oauth_context(state).oidc_config.enabled is False
         assert state.jwks_data is None
         assert any("TURNSTONE_OIDC_REDIRECT_BASE" in record.message for record in caplog.records)
 
     def test_initialize_keeps_enabled_but_no_jwks_on_jwks_failure(self):
         """JWKS fetch failure preserves enabled=True for lazy retry."""
         cfg = _make_config(redirect_base="https://app.example.com")
-        state = types.SimpleNamespace(oidc_config=cfg, jwks_data=None)
+        state = types.SimpleNamespace(jwks_data=None, oauth_context=OAuthContext(oidc_config=cfg))
 
         async def _ok(c, *, client=None):
             return c
@@ -2795,19 +2798,19 @@ class TestInitializeOIDCState:
             raise OIDCError("jwks down")
 
         with (
-            patch("turnstone.core.oidc.discover_oidc", side_effect=_ok),
-            patch("turnstone.core.oidc.fetch_jwks", side_effect=_jwks_boom),
+            patch("turnstone.core.oauth.oidc.discover_oidc", side_effect=_ok),
+            patch("turnstone.core.oauth.oidc.fetch_jwks", side_effect=_jwks_boom),
         ):
             asyncio.run(initialize_oidc_state(state))
 
-        assert state.oidc_config.enabled is True
-        assert state.oidc_config is cfg
+        assert oauth_context(state).oidc_config.enabled is True
+        assert oauth_context(state).oidc_config is cfg
         assert state.jwks_data is None
 
     def test_initialize_success(self):
         """Both discovery and JWKS prefetch succeed."""
         cfg = _make_config(redirect_base="https://app.example.com")
-        state = types.SimpleNamespace(oidc_config=cfg, jwks_data=None)
+        state = types.SimpleNamespace(jwks_data=None, oauth_context=OAuthContext(oidc_config=cfg))
 
         jwks = {"keys": [{"kid": "k1", "kty": "RSA"}]}
 
@@ -2818,13 +2821,13 @@ class TestInitializeOIDCState:
             return jwks
 
         with (
-            patch("turnstone.core.oidc.discover_oidc", side_effect=_ok),
-            patch("turnstone.core.oidc.fetch_jwks", side_effect=_jwks),
+            patch("turnstone.core.oauth.oidc.discover_oidc", side_effect=_ok),
+            patch("turnstone.core.oauth.oidc.fetch_jwks", side_effect=_jwks),
         ):
             asyncio.run(initialize_oidc_state(state))
 
-        assert state.oidc_config is cfg
-        assert state.oidc_config.enabled is True
+        assert oauth_context(state).oidc_config is cfg
+        assert oauth_context(state).oidc_config.enabled is True
         assert state.jwks_data == jwks
         assert state.oidc_http_client is not None
 
@@ -2837,14 +2840,14 @@ async def _async_return(value):
 class TestCloseOIDCState:
     def test_close_when_never_initialised(self):
         """close_oidc_state on bare state must not raise."""
-        from turnstone.core.oidc import close_oidc_state
+        from turnstone.core.oauth.oidc import close_oidc_state
 
         state = types.SimpleNamespace()
         asyncio.run(close_oidc_state(state))
 
     def test_close_releases_long_lived_client(self):
         """The long-lived client installed by initialize_oidc_state is aclosed."""
-        from turnstone.core.oidc import close_oidc_state
+        from turnstone.core.oauth.oidc import close_oidc_state
 
         client = MagicMock()
 
@@ -2868,7 +2871,7 @@ class TestLongLivedHTTPClientPassthrough:
         post-condition contract on initialize_oidc_state.
         """
         cfg = _make_config(redirect_base="https://app.example.com")
-        state = types.SimpleNamespace(oidc_config=cfg, jwks_data=None)
+        state = types.SimpleNamespace(jwks_data=None, oauth_context=OAuthContext(oidc_config=cfg))
 
         seen_clients: list[Any] = []
 
@@ -2881,8 +2884,8 @@ class TestLongLivedHTTPClientPassthrough:
             return {"keys": [{"kid": "k1"}]}
 
         with (
-            patch("turnstone.core.oidc.discover_oidc", side_effect=_discover),
-            patch("turnstone.core.oidc.fetch_jwks", side_effect=_jwks),
+            patch("turnstone.core.oauth.oidc.discover_oidc", side_effect=_discover),
+            patch("turnstone.core.oauth.oidc.fetch_jwks", side_effect=_jwks),
         ):
             asyncio.run(initialize_oidc_state(state))
 
@@ -2899,29 +2902,29 @@ class TestLongLivedHTTPClientPassthrough:
     def test_initialize_does_not_leak_client_on_discovery_failure(self):
         """Discovery exception path must close the transient and leave http_client None."""
         cfg = _make_config(redirect_base="https://app.example.com")
-        state = types.SimpleNamespace(oidc_config=cfg, jwks_data=None)
+        state = types.SimpleNamespace(jwks_data=None, oauth_context=OAuthContext(oidc_config=cfg))
 
         async def _boom(_cfg, *, client=None):
             raise RuntimeError("boom")
 
-        with patch("turnstone.core.oidc.discover_oidc", side_effect=_boom):
+        with patch("turnstone.core.oauth.oidc.discover_oidc", side_effect=_boom):
             asyncio.run(initialize_oidc_state(state))
 
-        assert state.oidc_config.enabled is False
+        assert oauth_context(state).oidc_config.enabled is False
         assert state.oidc_http_client is None
         assert state.jwks_data is None
 
     def test_initialize_does_not_leak_client_on_missing_redirect_base(self):
         """Missing redirect_base path returns before creating the long-lived client."""
         cfg = _make_config(redirect_base="")
-        state = types.SimpleNamespace(oidc_config=cfg, jwks_data=None)
+        state = types.SimpleNamespace(jwks_data=None, oauth_context=OAuthContext(oidc_config=cfg))
 
         async def _discover(c, *, client=None):
             return c
 
-        with patch("turnstone.core.oidc.discover_oidc", side_effect=_discover):
+        with patch("turnstone.core.oauth.oidc.discover_oidc", side_effect=_discover):
             asyncio.run(initialize_oidc_state(state))
 
-        assert state.oidc_config.enabled is False
+        assert oauth_context(state).oidc_config.enabled is False
         assert state.oidc_http_client is None
         assert state.jwks_data is None

@@ -34,6 +34,7 @@ import sqlalchemy as sa
 from alembic import command
 from alembic.config import Config
 
+from tests._oauth_runtime_helpers import make_oauth_context
 from tests._oidc_test_helpers import (
     ISSUER,
     TOKEN_ENDPOINT,
@@ -42,9 +43,10 @@ from tests._oidc_test_helpers import (
     mint_warn_state_reset,
 )
 from tests.conftest import make_mcp_token_cipher
+from turnstone.core import model_oauth
 from turnstone.core.judge import JudgeConfig
 from turnstone.core.mcp_crypto import MCPTokenStore
-from turnstone.core.mcp_oauth import mint_app_access_token, mint_obo_access_token
+from turnstone.core.model_oauth import mint_app_access_token, mint_obo_access_token
 from turnstone.core.model_registry import (
     ModelAuthConfigError,
     ModelConfig,
@@ -52,13 +54,14 @@ from turnstone.core.model_registry import (
     load_model_registry,
 )
 from turnstone.core.model_turn import ModelLane, resolve_model_binding
+from turnstone.core.oauth.context import TokenCoordination, oauth_context
 from turnstone.core.session import BackendAuthUnavailableError, ChatSession
-from turnstone.core.storage._sqlite import SQLiteBackend
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-    from turnstone.core.oidc import OIDCConfig
+    from turnstone.core.oauth.oidc import OIDCConfig
+    from turnstone.core.storage._sqlite import SQLiteBackend
 
 USER = "user-1"
 AUDIENCE = "https://models.example.com"
@@ -207,8 +210,8 @@ class TestMigration069:
 
 
 @pytest.fixture
-def storage(tmp_path: Any) -> SQLiteBackend:
-    return SQLiteBackend(str(tmp_path / "test.db"))
+def storage(tmp_path: Any, sqlite_backend_factory) -> SQLiteBackend:
+    return sqlite_backend_factory(str(tmp_path / "test.db"))
 
 
 class TestModelDefinitionStorage:
@@ -356,7 +359,7 @@ class TestGetClientKeyInjection:
     def _seen_api_key(self, cfg: ModelConfig, monkeypatch: Any) -> str:
         seen: dict[str, Any] = {}
 
-        def _spy(provider: str, *, base_url: str, api_key: str) -> object:
+        def _spy(provider: str, *, base_url: str, api_key: str, workspace_id: str = "") -> object:
             seen["api_key"] = api_key
             return object()
 
@@ -405,10 +408,12 @@ def _make_app_state(
 ) -> SimpleNamespace:
     return SimpleNamespace(
         auth_storage=storage,
-        mcp_token_store=MCPTokenStore(storage, make_mcp_token_cipher(), node_id="test"),
-        oidc_config=oidc_config,
-        obo_http_client=http_client,
-        mcp_oauth_refresh_locks={},
+        mcp_oauth_coordination=TokenCoordination(),
+        oauth_context=make_oauth_context(
+            token_store=MCPTokenStore(storage, make_mcp_token_cipher(), node_id="test"),
+            oidc_config=oidc_config,
+            http_client=http_client,
+        ),
     )
 
 
@@ -427,7 +432,9 @@ def _mk_response(status_code: int = 200, json_body: Any = None) -> MagicMock:
 
 
 def _seed_credential(state: SimpleNamespace, *, refresh_token: str = "rt-1") -> None:
-    state.mcp_token_store.upsert_oidc_credential(USER, ISSUER, refresh_token=refresh_token)
+    oauth_context(state).token_store.upsert_oidc_credential(
+        USER, ISSUER, refresh_token=refresh_token
+    )
 
 
 def _mint(state: SimpleNamespace, **kwargs: Any) -> Any:
@@ -448,8 +455,8 @@ class TestMintOboAccessToken:
         )
         state = _make_app_state(storage, http_client=client, oidc_config=make_oidc_config())
         _seed_credential(state)
-        state.mcp_token_store.get_user_token = MagicMock(  # type: ignore[method-assign]
-            wraps=state.mcp_token_store.get_user_token
+        oauth_context(state).token_store.get_user_token = MagicMock(
+            wraps=oauth_context(state).token_store.get_user_token
         )
 
         token = _mint(state)
@@ -466,12 +473,12 @@ class TestMintOboAccessToken:
             "client_secret": "csecret",
             "scope": f"{AUDIENCE}/.default",
         }
-        reads_after_mint = state.mcp_token_store.get_user_token.call_count
-        # Second call serves the mcp-loop memo — no DB decrypt or IdP trip.
+        reads_after_mint = oauth_context(state).token_store.get_user_token.call_count
+        # Second call serves the OAuth-loop memo — no DB decrypt or IdP trip.
         token2 = _mint(state)
         assert token2 == "at-minted"
         assert client.post.call_count == 1
-        assert state.mcp_token_store.get_user_token.call_count == reads_after_mint
+        assert oauth_context(state).token_store.get_user_token.call_count == reads_after_mint
 
     def test_minted_token_cached_in_db_and_shared_across_nodes(
         self, storage: SQLiteBackend
@@ -484,12 +491,14 @@ class TestMintOboAccessToken:
         )
         node_a = SimpleNamespace(
             auth_storage=storage,
-            mcp_token_store=MCPTokenStore(storage, cipher, node_id="A"),
-            oidc_config=make_oidc_config(),
-            obo_http_client=client,
-            mcp_oauth_refresh_locks={},
+            mcp_oauth_coordination=TokenCoordination(),
+            oauth_context=make_oauth_context(
+                token_store=MCPTokenStore(storage, cipher, node_id="A"),
+                oidc_config=make_oidc_config(),
+                http_client=client,
+            ),
         )
-        node_a.mcp_token_store.upsert_oidc_credential(USER, ISSUER, refresh_token="rt-1")
+        oauth_context(node_a).token_store.upsert_oidc_credential(USER, ISSUER, refresh_token="rt-1")
 
         assert _mint(node_a) == "at-minted"
         assert client.post.call_count == 1
@@ -497,9 +506,9 @@ class TestMintOboAccessToken:
         # Persisted as a "cache, not custody" row (refresh_token NULL),
         # decodable, identity-keyed on the owning alias.
         cache_server = f"__model_obo__:{MODEL_ALIAS}"
-        raw = storage.get_mcp_user_token(USER, cache_server)
+        raw = storage.get_oauth_token(USER, cache_server)
         assert raw is not None and raw["refresh_token_ct"] is None
-        plain = node_a.mcp_token_store.get_user_token(USER, cache_server)
+        plain = oauth_context(node_a).token_store.get_user_token(USER, cache_server)
         assert plain is not None
         assert plain["access_token"] == "at-minted"
         assert plain["audience"] == AUDIENCE
@@ -508,10 +517,12 @@ class TestMintOboAccessToken:
         # new IdP round-trip — no needless per-worker re-mint.
         node_b = SimpleNamespace(
             auth_storage=storage,
-            mcp_token_store=MCPTokenStore(storage, cipher, node_id="B"),
-            oidc_config=make_oidc_config(),
-            obo_http_client=client,
-            mcp_oauth_refresh_locks={},
+            mcp_oauth_coordination=TokenCoordination(),
+            oauth_context=make_oauth_context(
+                token_store=MCPTokenStore(storage, cipher, node_id="B"),
+                oidc_config=make_oidc_config(),
+                http_client=client,
+            ),
         )
         assert _mint(node_b) == "at-minted"
         assert client.post.call_count == 1
@@ -527,7 +538,7 @@ class TestMintOboAccessToken:
         _seed_credential(state, refresh_token="rt-1")
 
         assert _mint(state) == "at"
-        cred = state.mcp_token_store.get_oidc_credential(USER, ISSUER)
+        cred = oauth_context(state).token_store.get_oidc_credential(USER, ISSUER)
         assert cred is not None and cred["refresh_token"] == "rt-2"
 
     def test_force_refresh_bypasses_cache(self, storage: SQLiteBackend) -> None:
@@ -557,10 +568,9 @@ class TestMintOboAccessToken:
         self, storage: SQLiteBackend, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """The missing-credential cause is deduped per (user, audience)."""
-        from turnstone.core import mcp_oauth as mcp_oauth_module
 
         warned: set[tuple[str, str]] = set()
-        monkeypatch.setattr(mcp_oauth_module, "_MODEL_OBO_MISSING_CRED_WARNED", warned)
+        monkeypatch.setattr(model_oauth, "_MODEL_OBO_MISSING_CRED_WARNED", warned)
         client = MagicMock(spec=httpx.AsyncClient)
         client.post = AsyncMock()
         state = _make_app_state(storage, http_client=client, oidc_config=make_oidc_config())
@@ -574,29 +584,28 @@ class TestMintOboAccessToken:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """The two dedup namespaces are independent by construction."""
-        from turnstone.core import mcp_oauth as mcp_oauth_module
 
         user_full = {(f"user-{i}", "api://aud") for i in range(512)}
         operator_fresh: set[str] = set()
-        monkeypatch.setattr(mcp_oauth_module, "_MODEL_OBO_MISSING_CRED_WARNED", user_full)
-        monkeypatch.setattr(mcp_oauth_module, "_MODEL_MINT_MISCONFIG_WARNED", operator_fresh)
-        mcp_oauth_module._warn_model_mint_misconfig_once(
+        monkeypatch.setattr(model_oauth, "_MODEL_OBO_MISSING_CRED_WARNED", user_full)
+        monkeypatch.setattr(model_oauth, "_MODEL_MINT_MISCONFIG_WARNED", operator_fresh)
+        model_oauth._warn_model_mint_misconfig_once(
             "model_obo.oidc_not_enabled", "api://aud", "u-any", cause_key="api://aud"
         )
         assert operator_fresh == {"model_obo.oidc_not_enabled:api://aud"}
 
         operator_full = {f"cause-{i}:api://aud" for i in range(512)}
         user_fresh: set[tuple[str, str]] = set()
-        monkeypatch.setattr(mcp_oauth_module, "_MODEL_MINT_MISCONFIG_WARNED", operator_full)
-        monkeypatch.setattr(mcp_oauth_module, "_MODEL_OBO_MISSING_CRED_WARNED", user_fresh)
-        mcp_oauth_module._warn_model_obo_missing_credential_once(
+        monkeypatch.setattr(model_oauth, "_MODEL_MINT_MISCONFIG_WARNED", operator_full)
+        monkeypatch.setattr(model_oauth, "_MODEL_OBO_MISSING_CRED_WARNED", user_fresh)
+        model_oauth._warn_model_obo_missing_credential_once(
             "api://aud", "u-new", cause_key="api://aud"
         )
         assert user_fresh == {("u-new", "api://aud")}
 
     def test_success_clears_only_the_minting_users_cause(self, storage: SQLiteBackend) -> None:
         """The last-cause record is keyed per (prefix, alias, user)."""
-        from turnstone.core.mcp_oauth import model_mint_refusal_cause, model_obo_cache_server
+        from turnstone.core.model_oauth import model_mint_refusal_cause, model_obo_cache_server
 
         client = MagicMock(spec=httpx.AsyncClient)
         client.post = AsyncMock(
@@ -604,7 +613,9 @@ class TestMintOboAccessToken:
         )
         state = _make_app_state(storage, http_client=client, oidc_config=make_oidc_config())
         # bob has a captured credential; alice does not.
-        state.mcp_token_store.upsert_oidc_credential("bob", ISSUER, refresh_token="rt-bob")
+        oauth_context(state).token_store.upsert_oidc_credential(
+            "bob", ISSUER, refresh_token="rt-bob"
+        )
 
         async def _mint_as(user: str) -> Any:
             return await mint_obo_access_token(
@@ -629,14 +640,16 @@ class TestMintOboAccessToken:
     def test_cooldown_window_keeps_the_recorded_cause(self, storage: SQLiteBackend) -> None:
         """The record persists across cooldown short-circuits: only the
         recording user's successful mint clears a cause."""
-        from turnstone.core.mcp_oauth import model_mint_refusal_cause, model_obo_cache_server
+        from turnstone.core.model_oauth import model_mint_refusal_cause, model_obo_cache_server
 
         client = MagicMock(spec=httpx.AsyncClient)
         client.post = AsyncMock(
             return_value=_mk_response(200, {"access_token": "at-bob", "expires_in": 3600})
         )
         state = _make_app_state(storage, http_client=client, oidc_config=make_oidc_config())
-        state.mcp_token_store.upsert_oidc_credential("bob", ISSUER, refresh_token="rt-bob")
+        oauth_context(state).token_store.upsert_oidc_credential(
+            "bob", ISSUER, refresh_token="rt-bob"
+        )
 
         async def _mint_as(user: str) -> Any:
             return await mint_obo_access_token(
@@ -698,7 +711,7 @@ class TestMintOboAccessToken:
         client = MagicMock(spec=httpx.AsyncClient)
         client.post = AsyncMock()
         state = _make_app_state(storage, http_client=client, oidc_config=make_oidc_config())
-        state.mcp_token_store = None
+        oauth_context(state).token_store = None
         with caplog.at_level(logging.WARNING):
             assert _mint(state) is None
         matching = [
@@ -734,7 +747,7 @@ class TestMintOboAccessToken:
         # A failed mint falls back to the static credential (None), and never
         # auto-deletes the shared credential.
         assert _mint(state) is None
-        assert state.mcp_token_store.get_oidc_credential(USER, ISSUER) is not None
+        assert oauth_context(state).token_store.get_oidc_credential(USER, ISSUER) is not None
         # The audience-scoped cooldown suppresses a dead-grant retry storm.
         assert _mint(state) is None
         assert client.post.call_count == 1
@@ -744,7 +757,7 @@ class TestMintOboAccessToken:
         scopes, the row keys on the OWNING ALIAS, and the requested scopes
         land in the row's legible ``scopes`` column for the freshness gate.
         """
-        from turnstone.core.mcp_oauth import model_obo_cache_server
+        from turnstone.core.model_oauth import model_obo_cache_server
 
         client = MagicMock(spec=httpx.AsyncClient)
         client.post = AsyncMock(
@@ -768,13 +781,15 @@ class TestMintOboAccessToken:
         assert exchange.kwargs["data"]["scope"] == "aud-gw openid"
         assert exchange.kwargs["data"]["audience"] == AUDIENCE
 
-        plain = state.mcp_token_store.get_user_token(USER, model_obo_cache_server(MODEL_ALIAS))
+        plain = oauth_context(state).token_store.get_user_token(
+            USER, model_obo_cache_server(MODEL_ALIAS)
+        )
         assert plain is not None
         assert plain["access_token"] == "exchanged-at"
         assert plain["scopes"] == "aud-gw openid"
         assert plain["audience"] == AUDIENCE
         # Identity keys: another alias holds no row — one owner per key.
-        assert storage.get_mcp_user_token(USER, model_obo_cache_server("other-model")) is None
+        assert storage.get_oauth_token(USER, model_obo_cache_server("other-model")) is None
 
         # Warm re-mint with the same scopes serves the cache, zero IdP calls.
         assert _mint(state, scopes="aud-gw openid", grant_leg="rfc8693") == "exchanged-at"
@@ -788,7 +803,7 @@ class TestMintOboAccessToken:
         superseded bearer — the next mint overwrites the SAME identity key
         in place, leaving no stranded row behind.
         """
-        from turnstone.core.mcp_oauth import model_obo_cache_server
+        from turnstone.core.model_oauth import model_obo_cache_server
 
         client = MagicMock(spec=httpx.AsyncClient)
         client.post = AsyncMock(
@@ -812,7 +827,9 @@ class TestMintOboAccessToken:
         # one identity-keyed row now holds the narrow bearer.
         assert _mint(state, scopes="aud-gw", grant_leg="rfc8693") == "narrow-at"
         assert client.post.call_count == 4
-        plain = state.mcp_token_store.get_user_token(USER, model_obo_cache_server(MODEL_ALIAS))
+        plain = oauth_context(state).token_store.get_user_token(
+            USER, model_obo_cache_server(MODEL_ALIAS)
+        )
         assert plain is not None
         assert plain["access_token"] == "narrow-at"
         assert plain["scopes"] == "aud-gw"
@@ -845,7 +862,7 @@ class TestMintOboAccessToken:
         """A mode's pinned leg contradicting the deployment profile refuses
         with the recorded cause and ZERO IdP traffic, in both directions.
         """
-        from turnstone.core.mcp_oauth import model_mint_refusal_cause, model_obo_cause_key
+        from turnstone.core.model_oauth import model_mint_refusal_cause, model_obo_cause_key
 
         client = MagicMock(spec=httpx.AsyncClient)
         client.post = AsyncMock()
@@ -882,12 +899,8 @@ class TestMintOboAccessToken:
         under the builder's OWN prefix, distinct per alias, and a control
         character can never forge the digest spelling's separator shape.
         """
-        from turnstone.core.mcp_oauth import (
-            MODEL_APP_CACHE_PREFIX,
-            MODEL_OBO_CACHE_PREFIX,
-            model_app_cache_server,
-            model_obo_cache_server,
-        )
+        from turnstone.core.model_oauth import model_app_cache_server, model_obo_cache_server
+        from turnstone.core.token_store.store import MODEL_APP_CACHE_PREFIX, MODEL_OBO_CACHE_PREFIX
 
         # The whole console-legal range keys literally.
         assert model_obo_cache_server("gw.model-1") == f"{MODEL_OBO_CACHE_PREFIX}gw.model-1"
@@ -936,7 +949,7 @@ class TestMintOboAccessToken:
         bug — raised as the dispatch contract error, never silently sliced
         into a narrower privilege request than the caller asked for.
         """
-        from turnstone.core.mcp_oauth import MintDispatchContractError
+        from turnstone.core.model_oauth import MintDispatchContractError
         from turnstone.core.model_registry import MODEL_AUTH_TEXT_MAX_LEN
 
         client = MagicMock(spec=httpx.AsyncClient)
@@ -955,7 +968,7 @@ class TestMintOboAccessToken:
         identities end to end: one's successful mint never clears — or
         overwrites — the other's recorded cause.
         """
-        from turnstone.core.mcp_oauth import model_mint_refusal_cause, model_obo_cause_key
+        from turnstone.core.model_oauth import model_mint_refusal_cause, model_obo_cause_key
 
         client = MagicMock(spec=httpx.AsyncClient)
         client.post = AsyncMock(
@@ -996,7 +1009,7 @@ class TestMintOboAccessToken:
         mode-variants sharing an audience never overwrite each other's
         recorded cause — the leg axis of the scope-variant pin above.
         """
-        from turnstone.core.mcp_oauth import model_mint_refusal_cause, model_obo_cause_key
+        from turnstone.core.model_oauth import model_mint_refusal_cause, model_obo_cause_key
 
         client = MagicMock(spec=httpx.AsyncClient)
         client.post = AsyncMock(
@@ -1098,20 +1111,19 @@ class TestMintOboAccessToken:
         record (the one an operator is actively debugging) is evicted last,
         never first.
         """
-        from turnstone.core import mcp_oauth as mcp_oauth_module
 
-        for i in range(mcp_oauth_module._CAUSE_RECORD_CAP):
-            mcp_oauth_module._record_mint_refusal_cause("model_obo", f"k{i}", "u", "c")
-        assert len(mcp_oauth_module._MODEL_MINT_LAST_CAUSE) == mcp_oauth_module._CAUSE_RECORD_CAP
+        for i in range(model_oauth._CAUSE_RECORD_CAP):
+            model_oauth._record_mint_refusal_cause("model_obo", f"k{i}", "u", "c")
+        assert len(model_oauth._MODEL_MINT_LAST_CAUSE) == model_oauth._CAUSE_RECORD_CAP
         # Re-stamp the OLDEST record: dict overwrite alone would leave it at
         # its original insertion slot and the next eviction would hit it.
-        mcp_oauth_module._record_mint_refusal_cause("model_obo", "k0", "u", "hot")
-        mcp_oauth_module._record_mint_refusal_cause("model_obo", "k-new", "u", "newest")
-        assert len(mcp_oauth_module._MODEL_MINT_LAST_CAUSE) == mcp_oauth_module._CAUSE_RECORD_CAP
-        assert mcp_oauth_module.model_mint_refusal_cause("model_obo", "k-new", "u") == "newest"
+        model_oauth._record_mint_refusal_cause("model_obo", "k0", "u", "hot")
+        model_oauth._record_mint_refusal_cause("model_obo", "k-new", "u", "newest")
+        assert len(model_oauth._MODEL_MINT_LAST_CAUSE) == model_oauth._CAUSE_RECORD_CAP
+        assert model_oauth.model_mint_refusal_cause("model_obo", "k-new", "u") == "newest"
         # The re-stamped record survives; the least-recently-stamped (k1) went.
-        assert mcp_oauth_module.model_mint_refusal_cause("model_obo", "k0", "u") == "hot"
-        assert mcp_oauth_module.model_mint_refusal_cause("model_obo", "k1", "u") == ""
+        assert model_oauth.model_mint_refusal_cause("model_obo", "k0", "u") == "hot"
+        assert model_oauth.model_mint_refusal_cause("model_obo", "k1", "u") == ""
 
 
 # ---------------------------------------------------------------------------
@@ -1154,7 +1166,7 @@ class TestMintAppAccessToken:
         assert _mint_app(state) == "app-at"
         assert client.post.call_count == 1
         cache_server = f"__model_app__:{APP_ALIAS}"
-        raw = storage.get_mcp_user_token("__app__", cache_server)
+        raw = storage.get_oauth_token("__app__", cache_server)
         assert raw is not None and raw["refresh_token_ct"] is None
 
     def test_works_with_zero_user_credentials(self, storage: SQLiteBackend) -> None:
@@ -1164,7 +1176,7 @@ class TestMintAppAccessToken:
         )
         state = _make_app_state(storage, http_client=client, oidc_config=make_oidc_config())
         # The credential store is empty; the app grant still succeeds.
-        assert state.mcp_token_store.get_oidc_credential(USER, ISSUER) is None
+        assert oauth_context(state).token_store.get_oidc_credential(USER, ISSUER) is None
         assert _mint_app(state) == "app-at"
 
     def test_oidc_disabled_returns_none_no_http(self, storage: SQLiteBackend) -> None:
@@ -1223,7 +1235,7 @@ class TestMintAppAccessToken:
         strip BEFORE the whitespace trim: the edge control below shields a
         space that the trim must still remove afterwards.
         """
-        from turnstone.core.mcp_oauth import model_app_cache_server
+        from turnstone.core.model_oauth import model_app_cache_server
 
         client = MagicMock(spec=httpx.AsyncClient)
         client.post = AsyncMock(
@@ -1238,9 +1250,11 @@ class TestMintAppAccessToken:
         assert client.post.call_args.kwargs["data"]["scope"] == f"{AUDIENCE}/.default"
         # The cache row lives under the stripped identity key with the
         # stripped audience column.
-        raw = storage.get_mcp_user_token("__app__", model_app_cache_server("gw-app"))
+        raw = storage.get_oauth_token("__app__", model_app_cache_server("gw-app"))
         assert raw is not None
-        plain = state.mcp_token_store.get_user_token("__app__", model_app_cache_server("gw-app"))
+        plain = oauth_context(state).token_store.get_user_token(
+            "__app__", model_app_cache_server("gw-app")
+        )
         assert plain is not None and plain["audience"] == AUDIENCE
 
 
@@ -1263,7 +1277,7 @@ def _fake_session(
     )
     return SimpleNamespace(
         _registry=registry,
-        _mcp_mint_client=mcp,
+        _model_token_client=mcp,
         _mcp_effective_user_id=user_id,
         _config_store=None,
     )
@@ -1301,7 +1315,7 @@ class TestModelOboToken:
         assert ChatSession._model_backend_auth_token(sess, "tf") == "minted-jwt"
         # The mode pins its grant leg; entra_obo never forwards scopes. The
         # owning alias rides along — the mint's cache and cause key.
-        sess._mcp_mint_client.mint_model_obo_token_sync.assert_called_once_with(
+        sess._model_token_client.mint_model_obo_token_sync.assert_called_once_with(
             user_id=USER, alias="tf", audience=AUDIENCE, scopes="", grant_leg="entra"
         )
 
@@ -1309,7 +1323,7 @@ class TestModelOboToken:
         cfg = self._obo_cfg(alias="tf-kc", auth_mode="rfc8693_obo", obo_scopes="aud-gw openid")
         sess = _fake_session(registry=_registry_with(cfg), user_id=USER, mint_token="minted-jwt")
         assert ChatSession._model_backend_auth_token(sess, "tf-kc") == "minted-jwt"
-        sess._mcp_mint_client.mint_model_obo_token_sync.assert_called_once_with(
+        sess._model_token_client.mint_model_obo_token_sync.assert_called_once_with(
             user_id=USER,
             alias="tf-kc",
             audience=AUDIENCE,
@@ -1324,7 +1338,7 @@ class TestModelOboToken:
         sess = _fake_session(registry=_registry_with(cfg), user_id=None, mint_token="never")
         with pytest.raises(BackendAuthUnavailableError):
             ChatSession._model_backend_auth_token(sess, "tf-kc")
-        sess._mcp_mint_client.mint_model_obo_token_sync.assert_not_called()
+        sess._model_token_client.mint_model_obo_token_sync.assert_not_called()
 
     def test_rfc8693_fallback_warn_reads_scoped_cause(
         self, storage: SQLiteBackend, caplog: pytest.LogCaptureFixture
@@ -1368,7 +1382,7 @@ class TestModelOboToken:
         cfg = self._obo_cfg(obo_scopes="stale-scope")
         sess = _fake_session(registry=_registry_with(cfg), user_id=USER, mint_token="minted-jwt")
         assert ChatSession._model_backend_auth_token(sess, "tf") == "minted-jwt"
-        sess._mcp_mint_client.mint_model_obo_token_sync.assert_called_once_with(
+        sess._model_token_client.mint_model_obo_token_sync.assert_called_once_with(
             user_id=USER, alias="tf", audience=AUDIENCE, scopes="", grant_leg="entra"
         )
 
@@ -1417,14 +1431,16 @@ class TestModelOboToken:
         client.post = AsyncMock()
         state = _make_app_state(storage, http_client=client, oidc_config=make_oidc_config())
         _seed_credential(state)
-        state.mcp_token_store = MCPTokenStore(storage, make_mcp_token_cipher(), node_id="B")
+        oauth_context(state).token_store = MCPTokenStore(
+            storage, make_mcp_token_cipher(), node_id="B"
+        )
 
         # Aliased and legged like the entra_obo dispatch below, so the
         # record lands on the key its heartbeat reads.
         assert _mint(state, alias="tf", grant_leg="entra") is None
         assert client.post.call_count == 0  # refused before any IdP traffic
 
-        from turnstone.core.mcp_oauth import model_mint_refusal_cause, model_obo_cause_key
+        from turnstone.core.model_oauth import model_mint_refusal_cause, model_obo_cause_key
 
         assert (
             model_mint_refusal_cause(
@@ -1497,7 +1513,7 @@ class TestModelOboToken:
             ),
             user_id=USER,
         )
-        session._mcp_mint_client = SimpleNamespace(
+        session._model_token_client = SimpleNamespace(
             mint_model_obo_token_sync=MagicMock(return_value="minted-jwt"),
             mint_app_token_sync=MagicMock(return_value="app-jwt"),
         )
@@ -1513,14 +1529,14 @@ class TestModelOboToken:
         assert output_resolver == session._model_backend_auth_token
         assert intent_resolver is not None
         assert intent_resolver("tf", intent_judge._lane.backend_auth_config) == "minted-jwt"
-        session._mcp_mint_client.mint_model_obo_token_sync.assert_called_once_with(
+        session._model_token_client.mint_model_obo_token_sync.assert_called_once_with(
             user_id=USER,
             alias="tf",
             audience=AUDIENCE,
             scopes="",
             grant_leg="entra",
         )
-        session._mcp_mint_client.mint_app_token_sync.assert_not_called()
+        session._model_token_client.mint_app_token_sync.assert_not_called()
 
     def test_main_lane_carries_backend_auth_resolver(self) -> None:
         """The main loop's lane wires the session's mint resolver; the
@@ -1627,14 +1643,14 @@ class TestModelOboToken:
         assert lane.backend_auth_resolver is not None
         assert lane.backend_auth_config is old_cfg
         assert lane.backend_auth_resolver(lane.alias, lane.backend_auth_config) == "old-jwt"
-        sess._mcp_mint_client.mint_model_obo_token_sync.assert_called_once_with(
+        sess._model_token_client.mint_model_obo_token_sync.assert_called_once_with(
             user_id=USER,
             alias="tf",
             audience="api://old-gateway",
             scopes="old.scope openid",
             grant_leg="rfc8693",
         )
-        sess._mcp_mint_client.mint_app_token_sync.assert_not_called()
+        sess._model_token_client.mint_app_token_sync.assert_not_called()
 
     def test_fail_closed_refusal_never_enters_model_fallback_chain(self) -> None:
         sess = MagicMock()
@@ -1662,14 +1678,14 @@ class TestModelOboToken:
         reg = _registry_with(static_cfg)
         sess = _fake_session(registry=reg, user_id=USER, mint_token="unused")
         assert ChatSession._model_backend_auth_token(sess, "plain") is None
-        sess._mcp_mint_client.mint_model_obo_token_sync.assert_not_called()
+        sess._model_token_client.mint_model_obo_token_sync.assert_not_called()
 
     def test_no_user_context_refuses_and_never_mints(self) -> None:
         reg = _registry_with(self._obo_cfg())
         sess = _fake_session(registry=reg, user_id="", mint_token="unused")
         with pytest.raises(BackendAuthUnavailableError):
             ChatSession._model_backend_auth_token(sess, "tf")
-        sess._mcp_mint_client.mint_model_obo_token_sync.assert_not_called()
+        sess._model_token_client.mint_model_obo_token_sync.assert_not_called()
 
     def test_failed_mint_falls_back_to_static(self) -> None:
         reg = _registry_with(self._obo_cfg())
@@ -1696,7 +1712,7 @@ class TestModelOboToken:
     def test_missing_mint_host_without_real_static_key_always_refuses(self) -> None:
         reg = _registry_with(self._obo_cfg(api_key=""))
         sess = _fake_session(registry=reg, user_id=USER, mint_token=None)
-        sess._mcp_mint_client = None
+        sess._model_token_client = None
 
         with pytest.raises(BackendAuthUnavailableError):
             ChatSession._model_backend_auth_token(sess, "tf")
@@ -1717,7 +1733,7 @@ class TestModelOboToken:
         sess = _fake_session(registry=reg, user_id=USER, mint_token="never")
         with pytest.raises(BackendAuthUnavailableError, match="grant-profile pairing"):
             ChatSession._model_backend_auth_token(sess, "tf")
-        sess._mcp_mint_client.mint_model_obo_token_sync.assert_not_called()
+        sess._model_token_client.mint_model_obo_token_sync.assert_not_called()
 
     # -- entra_app (app-identity / client-credentials) --------------------------
 
@@ -1738,10 +1754,10 @@ class TestModelOboToken:
         reg = _registry_with(self._app_cfg())
         sess = _fake_session(registry=reg, user_id="", mint_token=None, app_token="app-jwt")
         assert ChatSession._model_backend_auth_token(sess, "tf") == "app-jwt"
-        sess._mcp_mint_client.mint_app_token_sync.assert_called_once_with(
+        sess._model_token_client.mint_app_token_sync.assert_called_once_with(
             alias="tf", audience=AUDIENCE
         )
-        sess._mcp_mint_client.mint_model_obo_token_sync.assert_not_called()
+        sess._model_token_client.mint_model_obo_token_sync.assert_not_called()
 
     def test_app_alias_uses_app_identity_even_with_user(self) -> None:
         # A user is present, but entra_app deliberately uses the app identity,
@@ -1749,7 +1765,7 @@ class TestModelOboToken:
         reg = _registry_with(self._app_cfg())
         sess = _fake_session(registry=reg, user_id=USER, mint_token="obo-jwt", app_token="app-jwt")
         assert ChatSession._model_backend_auth_token(sess, "tf") == "app-jwt"
-        sess._mcp_mint_client.mint_model_obo_token_sync.assert_not_called()
+        sess._model_token_client.mint_model_obo_token_sync.assert_not_called()
 
     def test_app_failed_mint_falls_back_to_static(self) -> None:
         reg = _registry_with(self._app_cfg())
@@ -1773,31 +1789,24 @@ class TestMintBridgeContractViolation:
         without the exchange leg pinned) and must surface at ERROR — while
         still returning the fallback-eligible None."""
         import logging
-        import threading
 
-        from turnstone.core import mcp_client as mcp_client_module
-        from turnstone.core.mcp_oauth import MintDispatchContractError
+        from turnstone.core.model_oauth import MintDispatchContractError, OAuthModelTokenClient
+        from turnstone.core.oauth.context import OAuthContext
+        from turnstone.core.oauth.runtime import OAuthRuntime
 
         async def _raiser(**_kwargs: Any) -> str | None:
             raise MintDispatchContractError(
                 "mint_obo_access_token: scopes require grant_leg='rfc8693'"
             )
 
-        monkeypatch.setattr(mcp_client_module, "mint_obo_access_token", _raiser)
-
-        loop = asyncio.new_event_loop()
-        thread = threading.Thread(target=loop.run_forever, daemon=True)
-        thread.start()
-        try:
-            stub = SimpleNamespace(_loop=loop, _app_state=object())
-            with caplog.at_level(logging.DEBUG):
-                token = mcp_client_module.MCPClientManager.mint_model_obo_token_sync(
-                    stub, user_id=USER, alias=MODEL_ALIAS, audience=AUDIENCE, scopes="aud-gw"
-                )
-        finally:
-            loop.call_soon_threadsafe(loop.stop)
-            thread.join(timeout=5)
-            loop.close()
+        monkeypatch.setattr(model_oauth, "_mint_obo_access_token", _raiser)
+        context = OAuthContext()
+        context.runtime = OAuthRuntime(context)
+        context.runtime.start()
+        with caplog.at_level(logging.DEBUG):
+            token = OAuthModelTokenClient(context).mint_model_obo_token_sync(
+                user_id=USER, alias=MODEL_ALIAS, audience=AUDIENCE, scopes="aud-gw"
+            )
 
         assert token is None
         errors = [

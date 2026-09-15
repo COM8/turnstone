@@ -18,9 +18,13 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.routing import Mount, Route
 from starlette.testclient import TestClient
 
+from turnstone.core.oauth.context import oauth_context
+
 if TYPE_CHECKING:
     from starlette.requests import Request
     from starlette.responses import Response
+
+    from turnstone.core.storage._sqlite import SQLiteBackend
 
 from turnstone.console.server import (
     _collect_mcp_status,
@@ -41,7 +45,6 @@ from turnstone.console.server import (
     admin_update_mcp_server,
 )
 from turnstone.core.auth import AuthResult
-from turnstone.core.storage._sqlite import SQLiteBackend
 
 # ---------------------------------------------------------------------------
 # Auth middleware variants
@@ -193,8 +196,8 @@ def _routes_with_internal() -> list[Mount]:
 
 
 @pytest.fixture
-def storage(tmp_path):
-    return SQLiteBackend(str(tmp_path / "test.db"))
+def storage(tmp_path, sqlite_backend_factory):
+    return sqlite_backend_factory(str(tmp_path / "test.db"))
 
 
 def _install_token_store(app, storage) -> None:
@@ -202,16 +205,13 @@ def _install_token_store(app, storage) -> None:
     the OAuth client-secret write path.  Uses a deterministic test key."""
     from cryptography.fernet import Fernet
 
-    from turnstone.core.mcp_crypto import (
-        MCPTokenCipher,
-        MCPTokenCipherConfig,
-        MCPTokenStore,
-    )
+    from turnstone.core.mcp_crypto import MCPTokenStore
+    from turnstone.core.token_store.crypto import TokenCipher, TokenCipherConfig
 
     raw_key = base64.urlsafe_b64decode(Fernet.generate_key())
-    cipher = MCPTokenCipher(MCPTokenCipherConfig(keys=(raw_key,)))
-    app.state.mcp_token_cipher = cipher
-    app.state.mcp_token_store = MCPTokenStore(
+    cipher = TokenCipher(TokenCipherConfig(keys=(raw_key,)))
+    oauth_context(app.state).cipher = cipher
+    oauth_context(app.state).token_store = MCPTokenStore(
         storage, cipher, node_id="test", audit_storage=storage
     )
 
@@ -244,7 +244,7 @@ def client(storage):
     # Default: OIDC enabled under the entra profile so oauth_obo writes pass the
     # requirement gate. Per-test overrides install rfc8693 / disabled / bad
     # profile as needed.
-    app.state.oidc_config = _enabled_oidc("entra")
+    oauth_context(app.state).oidc_config = _enabled_oidc("entra")
     return TestClient(app)
 
 
@@ -268,8 +268,8 @@ def client_no_token_store(storage):
         middleware=[Middleware(_InjectAuthMiddleware)],
     )
     app.state.auth_storage = storage
-    app.state.mcp_token_store = None
-    app.state.mcp_token_cipher = None
+    oauth_context(app.state).token_store = None
+    oauth_context(app.state).cipher = None
     return TestClient(app)
 
 
@@ -683,7 +683,7 @@ class TestUpdateMcpServer:
         """
         import sqlalchemy as sa
 
-        from turnstone.core.storage._schema import mcp_user_tokens
+        from turnstone.core.storage._schema import oauth_tokens
 
         # Seed an oauth_user row at URL_A.
         r = client.post(
@@ -701,10 +701,10 @@ class TestUpdateMcpServer:
         # Plant a per-user token row keyed on the server name.
         with storage._engine.connect() as conn:
             conn.execute(
-                sa.insert(mcp_user_tokens),
+                sa.insert(oauth_tokens),
                 {
                     "user_id": "u1",
-                    "server_name": "url-change-purge",
+                    "token_key": "url-change-purge",
                     "access_token_ct": b"\x00ciphertext-a",
                     "refresh_token_ct": b"\x00ciphertext-r",
                     "expires_at": "2026-12-31T00:00:00",
@@ -718,8 +718,8 @@ class TestUpdateMcpServer:
             conn.commit()
             count_before = conn.execute(
                 sa.select(sa.func.count())
-                .select_from(mcp_user_tokens)
-                .where(mcp_user_tokens.c.server_name == "url-change-purge")
+                .select_from(oauth_tokens)
+                .where(oauth_tokens.c.token_key == "url-change-purge")
             ).scalar()
         assert count_before == 1
 
@@ -738,8 +738,8 @@ class TestUpdateMcpServer:
         with storage._engine.connect() as conn:
             count_after = conn.execute(
                 sa.select(sa.func.count())
-                .select_from(mcp_user_tokens)
-                .where(mcp_user_tokens.c.server_name == "url-change-purge")
+                .select_from(oauth_tokens)
+                .where(oauth_tokens.c.token_key == "url-change-purge")
             ).scalar()
         assert count_after == 0, "URL change must purge per-user tokens"
 
@@ -850,7 +850,7 @@ class TestUpdateMcpServer:
         credential, so with capture_user_credential off, login persists nothing
         and every dispatch returns kind='missing' with an unsatisfiable remedy.
         Reject at write time."""
-        client.app.state.oidc_config = SimpleNamespace(
+        oauth_context(client.app.state).oidc_config = SimpleNamespace(
             enabled=True,
             issuer="https://idp.example.com",
             obo_grant_profile="entra",
@@ -874,7 +874,9 @@ class TestUpdateMcpServer:
         install with OIDC disabled can NEVER mint. Reject at write time (a
         permanent misconfig otherwise surfaces per-dispatch as a retryable
         transient that never heals)."""
-        client.app.state.oidc_config = SimpleNamespace(enabled=False, obo_grant_profile="entra")
+        oauth_context(client.app.state).oidc_config = SimpleNamespace(
+            enabled=False, obo_grant_profile="entra"
+        )
         r = client.post(
             "/v1/api/admin/mcp-servers",
             json={
@@ -905,7 +907,7 @@ class TestUpdateMcpServer:
             oauth_audience="api://mcp-a",
         )
         # Console process booted while the IdP was briefly unreachable.
-        client.app.state.oidc_config = SimpleNamespace(
+        oauth_context(client.app.state).oidc_config = SimpleNamespace(
             enabled=False,
             issuer="https://idp.example.com",
             obo_grant_profile="entra",
@@ -924,7 +926,7 @@ class TestUpdateMcpServer:
         # edit of the EXISTING obo server is still allowed — the deployment
         # checks only fire on create / flip-into-obo, so an operator is never
         # locked out of disabling or editing a server (review finding R8-1).
-        client.app.state.oidc_config = SimpleNamespace(
+        oauth_context(client.app.state).oidc_config = SimpleNamespace(
             enabled=False,
             issuer="",
             obo_grant_profile="entra",
@@ -942,7 +944,7 @@ class TestUpdateMcpServer:
         fresh oauth_obo server (or flipping one into obo) while OIDC is fully
         operator-disabled is rejected — only same-type edits of an existing obo
         server skip the deployment checks."""
-        client.app.state.oidc_config = SimpleNamespace(
+        oauth_context(client.app.state).oidc_config = SimpleNamespace(
             enabled=False,
             issuer="",
             obo_grant_profile="entra",
@@ -966,7 +968,7 @@ class TestUpdateMcpServer:
         """Review finding: a typo'd deployment obo_grant_profile leaves the mint
         leg unresolved (obo_misconfigured per dispatch), so reject it at the
         write choke point rather than as a runtime transient."""
-        client.app.state.oidc_config = _enabled_oidc("bogus-profile")
+        oauth_context(client.app.state).oidc_config = _enabled_oidc("bogus-profile")
         r = client.post(
             "/v1/api/admin/mcp-servers",
             json={
@@ -1012,7 +1014,7 @@ class TestUpdateMcpServer:
         the mint cache invariant forbids)."""
         import sqlalchemy as sa
 
-        from turnstone.core.storage._schema import mcp_user_tokens
+        from turnstone.core.storage._schema import oauth_tokens
 
         r = client.post(
             "/v1/api/admin/mcp-servers",
@@ -1030,10 +1032,10 @@ class TestUpdateMcpServer:
 
         with storage._engine.connect() as conn:
             conn.execute(
-                sa.insert(mcp_user_tokens),
+                sa.insert(oauth_tokens),
                 {
                     "user_id": "u1",
-                    "server_name": "flip-to-obo",
+                    "token_key": "flip-to-obo",
                     "access_token_ct": b"\x00ct-a",
                     "refresh_token_ct": b"\x00ct-r",
                     "expires_at": "2026-12-31T00:00:00",
@@ -1060,8 +1062,8 @@ class TestUpdateMcpServer:
         with storage._engine.connect() as conn:
             remaining = conn.execute(
                 sa.select(sa.func.count())
-                .select_from(mcp_user_tokens)
-                .where(mcp_user_tokens.c.server_name == "flip-to-obo")
+                .select_from(oauth_tokens)
+                .where(oauth_tokens.c.token_key == "flip-to-obo")
             ).scalar()
         assert remaining == 0, "oauth_user→oauth_obo flip must purge stale per-user rows"
 
@@ -1110,7 +1112,7 @@ class TestUpdateMcpServer:
         snap rather than a silent drop — while the console-realistic flip (the
         form clears the semantic field on the auth-type switch, so scopes is
         omitted/empty) succeeds with scopes NULL."""
-        client.app.state.oidc_config = _enabled_oidc("entra")
+        oauth_context(client.app.state).oidc_config = _enabled_oidc("entra")
         # Explicit non-empty scopes on the flip → 400 (they can't apply on entra).
         sid = self._create_oauth_user_row_with_scopes(client, "flip-resend-entra")
         rejected = client.put(
@@ -1138,7 +1140,7 @@ class TestUpdateMcpServer:
         Keycloak optional-audience scope can legitimately equal the old
         consent scope string) must NOT have it silently nulled; only an
         omitted field clears (previous test)."""
-        client.app.state.oidc_config = _enabled_oidc("rfc8693")
+        oauth_context(client.app.state).oidc_config = _enabled_oidc("rfc8693")
         sid = self._create_oauth_user_row_with_scopes(client, "flip-resend-rfc")
         r2 = client.put(
             f"/v1/api/admin/mcp-servers/{sid}",
@@ -1167,7 +1169,7 @@ class TestUpdateMcpServer:
             oauth_scopes="custom.scope",
         )
         # Now the deployment is on the entra profile.
-        client.app.state.oidc_config = _enabled_oidc("entra")
+        oauth_context(client.app.state).oidc_config = _enabled_oidc("entra")
 
         # An unrelated maintenance edit (disable) — does NOT touch scopes.
         r = client.put(
@@ -1197,7 +1199,7 @@ class TestUpdateMcpServer:
             oauth_audience="api://mcp-a",
         )
         for i in range(2):
-            storage.create_mcp_user_token(
+            storage.create_oauth_token(
                 f"u{i}",
                 "obo-count",
                 access_token_ct=b"\x00ct",
@@ -1221,7 +1223,7 @@ class TestUpdateMcpServer:
         tokens minted for the OLD audience (they are audience-bound)."""
         import sqlalchemy as sa
 
-        from turnstone.core.storage._schema import mcp_user_tokens
+        from turnstone.core.storage._schema import oauth_tokens
 
         r = client.post(
             "/v1/api/admin/mcp-servers",
@@ -1236,10 +1238,10 @@ class TestUpdateMcpServer:
         sid = r.json()["server_id"]
         with storage._engine.connect() as conn:
             conn.execute(
-                sa.insert(mcp_user_tokens),
+                sa.insert(oauth_tokens),
                 {
                     "user_id": "u1",
-                    "server_name": "aud-change",
+                    "token_key": "aud-change",
                     "access_token_ct": b"\x00ct",
                     "refresh_token_ct": None,
                     "expires_at": "2026-12-31T00:00:00",
@@ -1260,15 +1262,15 @@ class TestUpdateMcpServer:
         with storage._engine.connect() as conn:
             remaining = conn.execute(
                 sa.select(sa.func.count())
-                .select_from(mcp_user_tokens)
-                .where(mcp_user_tokens.c.server_name == "aud-change")
+                .select_from(oauth_tokens)
+                .where(oauth_tokens.c.token_key == "aud-change")
             ).scalar()
         assert remaining == 0, "audience change must purge old-audience cache rows"
 
     def _seed_obo_row_with_cache(self, client, storage, *, name: str, scopes: str | None) -> str:
         import sqlalchemy as sa
 
-        from turnstone.core.storage._schema import mcp_user_tokens
+        from turnstone.core.storage._schema import oauth_tokens
 
         r = client.post(
             "/v1/api/admin/mcp-servers",
@@ -1284,10 +1286,10 @@ class TestUpdateMcpServer:
         sid: str = r.json()["server_id"]
         with storage._engine.connect() as conn:
             conn.execute(
-                sa.insert(mcp_user_tokens),
+                sa.insert(oauth_tokens),
                 {
                     "user_id": "u1",
-                    "server_name": name,
+                    "token_key": name,
                     "access_token_ct": b"\x00ct",
                     "refresh_token_ct": None,
                     "expires_at": "2026-12-31T00:00:00",
@@ -1304,13 +1306,13 @@ class TestUpdateMcpServer:
     def _count_cache_rows(self, storage, name: str) -> int:
         import sqlalchemy as sa
 
-        from turnstone.core.storage._schema import mcp_user_tokens
+        from turnstone.core.storage._schema import oauth_tokens
 
         with storage._engine.connect() as conn:
             count = conn.execute(
                 sa.select(sa.func.count())
-                .select_from(mcp_user_tokens)
-                .where(mcp_user_tokens.c.server_name == name)
+                .select_from(oauth_tokens)
+                .where(oauth_tokens.c.token_key == name)
             ).scalar()
         return int(count or 0)
 
@@ -1319,7 +1321,7 @@ class TestUpdateMcpServer:
         bearer's privileges exactly like the audience does — narrowing
         oauth_scopes must purge cached rows or the reduction silently waits
         out the token TTL (inconsistent with the audience purge)."""
-        client.app.state.oidc_config = _enabled_oidc("rfc8693")
+        oauth_context(client.app.state).oidc_config = _enabled_oidc("rfc8693")
         sid = self._seed_obo_row_with_cache(
             client, storage, name="scope-change", scopes="api.read api.write"
         )
@@ -1336,7 +1338,7 @@ class TestUpdateMcpServer:
         """Review finding companion: the admin form re-submits the pre-filled
         scopes on every save — an EQUAL value is normalized out of the update
         and must not flush every user's minted tokens."""
-        client.app.state.oidc_config = _enabled_oidc("rfc8693")
+        oauth_context(client.app.state).oidc_config = _enabled_oidc("rfc8693")
         sid = self._seed_obo_row_with_cache(client, storage, name="scope-noop", scopes="api.read")
         r2 = client.put(
             f"/v1/api/admin/mcp-servers/{sid}",
@@ -1353,7 +1355,7 @@ class TestUpdateMcpServer:
         carried over, every consent yields a wrong-resource token that 401s
         with no visible cause. The flip must clear it (and the rfc8693
         exchange scopes) unless the request explicitly sets new values."""
-        client.app.state.oidc_config = _enabled_oidc("rfc8693")
+        oauth_context(client.app.state).oidc_config = _enabled_oidc("rfc8693")
         sid = self._seed_obo_row_with_cache(client, storage, name="flip-back", scopes="api.read")
         r2 = client.put(
             f"/v1/api/admin/mcp-servers/{sid}",
@@ -1375,11 +1377,11 @@ class TestUpdateMcpServer:
         # The legacy-scoped entra row arises from a deployment profile switch:
         # the row is created while the profile is rfc8693 (scopes accepted),
         # then the deployment flips to entra.
-        client.app.state.oidc_config = _enabled_oidc("rfc8693")
+        oauth_context(client.app.state).oidc_config = _enabled_oidc("rfc8693")
         sid = self._seed_obo_row_with_cache(
             client, storage, name="entra-resend", scopes="legacy.scope"
         )
-        client.app.state.oidc_config = _enabled_oidc("entra")
+        oauth_context(client.app.state).oidc_config = _enabled_oidc("entra")
         # Equal re-send + unrelated change → accepted, scopes untouched.
         r2 = client.put(
             f"/v1/api/admin/mcp-servers/{sid}",
@@ -1399,7 +1401,7 @@ class TestUpdateMcpServer:
         """#551 follow-up: oauth_scopes is meaningless for the entra grant leg
         (it mints <audience>/.default), so the write path rejects it rather than
         silently ignoring it at mint time."""
-        client.app.state.oidc_config = _enabled_oidc("entra")
+        oauth_context(client.app.state).oidc_config = _enabled_oidc("entra")
         r = client.post(
             "/v1/api/admin/mcp-servers",
             json={
@@ -1639,6 +1641,224 @@ class TestUpdateMcpServer:
 # ---------------------------------------------------------------------------
 # Delete
 # ---------------------------------------------------------------------------
+
+
+class TestOAuthUrlCanonicalization:
+    """User-scoped rows store the canonical RFC 8707 resource identifier.
+
+    The stored value is what discovery derives its metadata URL from and
+    what every token request sends as ``resource=``, so the row shows the
+    value on the wire. A spelling-only difference is the same resource: it
+    must not purge user tokens or drop the cached issuer, while a real URL
+    or authorization-server change must drop the cached issuer.
+    """
+
+    def _create(self, client, name: str, url: str, auth_type: str = "oauth_user"):
+        return client.post(
+            "/v1/api/admin/mcp-servers",
+            json={
+                "name": name,
+                "transport": "streamable-http",
+                "url": url,
+                "auth_type": auth_type,
+                "oauth_client_id": "cli_seed",
+            },
+        )
+
+    def test_create_stores_canonical_form(self, client, storage):
+        r = self._create(client, "canon-create", "https://MCP.Example.com:443/sse/")
+        assert r.status_code == 200, r.text
+        row = storage.get_mcp_server(r.json()["server_id"])
+        assert row["url"] == "https://mcp.example.com/sse/"
+
+    @pytest.mark.parametrize(
+        "url",
+        ["https://mcp.example.com/sse#v2", "https://u:p@mcp.example.com/sse"],
+        ids=["fragment", "credentials"],
+    )
+    def test_create_rejects_fragment_and_credentials(self, client, url):
+        r = self._create(client, "canon-reject", url)
+        assert r.status_code == 400, r.text
+        assert r.json()["error"].startswith("url:")
+
+    def test_create_keeps_typed_form_for_static_rows(self, client, storage):
+        r = self._create(client, "canon-static", "https://MCP.Example.com/", auth_type="static")
+        assert r.status_code == 200, r.text
+        assert storage.get_mcp_server(r.json()["server_id"])["url"] == "https://MCP.Example.com/"
+
+    def test_spelling_only_update_neither_purges_nor_clears_cache(self, client, storage):
+        from unittest.mock import patch
+
+        r = self._create(client, "canon-spell", "https://orig.example.com/sse")
+        assert r.status_code == 200, r.text
+        sid = r.json()["server_id"]
+        storage.update_mcp_server(sid, oauth_as_issuer_cached="https://as.example.com")
+
+        with patch.object(
+            storage,
+            "delete_mcp_oauth_rows_by_server_name",
+            wraps=storage.delete_mcp_oauth_rows_by_server_name,
+        ) as purge:
+            r2 = client.put(
+                f"/v1/api/admin/mcp-servers/{sid}",
+                json={"url": "https://ORIG.example.com:443/sse"},
+            )
+        assert r2.status_code == 200, r2.text
+        row = storage.get_mcp_server(sid)
+        assert row["url"] == "https://orig.example.com/sse"
+        assert row["oauth_as_issuer_cached"] == "https://as.example.com"
+        purge.assert_not_called()
+
+    def test_url_change_purges_and_clears_cached_issuer(self, client, storage):
+        from unittest.mock import patch
+
+        r = self._create(client, "canon-move", "https://orig.example.com/sse")
+        assert r.status_code == 200, r.text
+        sid = r.json()["server_id"]
+        storage.update_mcp_server(sid, oauth_as_issuer_cached="https://as.example.com")
+
+        with patch.object(
+            storage,
+            "delete_mcp_oauth_rows_by_server_name",
+            wraps=storage.delete_mcp_oauth_rows_by_server_name,
+        ) as purge:
+            r2 = client.put(
+                f"/v1/api/admin/mcp-servers/{sid}",
+                json={"url": "https://orig.example.com/mcp"},
+            )
+        assert r2.status_code == 200, r2.text
+        row = storage.get_mcp_server(sid)
+        assert row["url"] == "https://orig.example.com/mcp"
+        assert row["oauth_as_issuer_cached"] is None
+        purge.assert_called_once_with("canon-move")
+
+    def test_as_override_change_purges_and_clears_cached_issuer(self, client, storage):
+        # Pointing a row at a different authorization server is a
+        # token-binding change: the stored refresh tokens were issued by the
+        # old one, and the next refresh would present them to the new one.
+        from unittest.mock import patch
+
+        r = self._create(client, "canon-as", "https://orig.example.com/sse")
+        assert r.status_code == 200, r.text
+        sid = r.json()["server_id"]
+        storage.update_mcp_server(sid, oauth_as_issuer_cached="https://as.example.com")
+
+        with patch.object(
+            storage,
+            "delete_mcp_oauth_rows_by_server_name",
+            wraps=storage.delete_mcp_oauth_rows_by_server_name,
+        ) as purge:
+            r2 = client.put(
+                f"/v1/api/admin/mcp-servers/{sid}",
+                json={"oauth_authorization_server_url": "https://as2.example.com"},
+            )
+        assert r2.status_code == 200, r2.text
+        row = storage.get_mcp_server(sid)
+        assert row["oauth_authorization_server_url"] == "https://as2.example.com"
+        assert row["oauth_as_issuer_cached"] is None
+        purge.assert_called_once_with("canon-as")
+
+    def test_as_override_resent_unchanged_does_not_purge(self, client, storage):
+        # The admin form re-sends every pre-filled field, so an unrelated
+        # save must not read as an authorization-server change.
+        from unittest.mock import patch
+
+        r = client.post(
+            "/v1/api/admin/mcp-servers",
+            json={
+                "name": "canon-as-noop",
+                "transport": "streamable-http",
+                "url": "https://orig.example.com/sse",
+                "auth_type": "oauth_user",
+                "oauth_client_id": "cli_seed",
+                "oauth_authorization_server_url": "https://as.example.com",
+            },
+        )
+        assert r.status_code == 200, r.text
+        sid = r.json()["server_id"]
+
+        with patch.object(
+            storage,
+            "delete_mcp_oauth_rows_by_server_name",
+            wraps=storage.delete_mcp_oauth_rows_by_server_name,
+        ) as purge:
+            r2 = client.put(
+                f"/v1/api/admin/mcp-servers/{sid}",
+                json={
+                    "oauth_authorization_server_url": "https://as.example.com",
+                    "enabled": False,
+                },
+            )
+        assert r2.status_code == 200, r2.text
+        purge.assert_not_called()
+
+    def test_as_override_change_clears_a_dynamic_client_id(self, client, storage):
+        # A dynamically registered client_id was issued BY the old
+        # authorization server and means nothing at the new one; clearing it
+        # lets registration run again. A pre-registered id is the operator's
+        # own value and is left alone.
+        for mode, expected in (("dynamic", None), ("preregistered", "cli_seed")):
+            r = client.post(
+                "/v1/api/admin/mcp-servers",
+                json={
+                    "name": f"canon-dcr-{mode}",
+                    "transport": "streamable-http",
+                    "url": "https://orig.example.com/sse",
+                    "auth_type": "oauth_user",
+                    "oauth_client_id": "cli_seed",
+                    "oauth_registration_mode": mode,
+                    "oauth_authorization_server_url": "https://as.example.com",
+                },
+            )
+            assert r.status_code == 200, r.text
+            sid = r.json()["server_id"]
+            r2 = client.put(
+                f"/v1/api/admin/mcp-servers/{sid}",
+                json={"oauth_authorization_server_url": "https://as2.example.com"},
+            )
+            assert r2.status_code == 200, r2.text
+            assert storage.get_mcp_server(sid)["oauth_client_id"] == expected, mode
+
+    def test_update_rejects_fragment(self, client, storage):
+        r = self._create(client, "canon-upd-reject", "https://orig.example.com/sse")
+        assert r.status_code == 200, r.text
+        sid = r.json()["server_id"]
+        r2 = client.put(
+            f"/v1/api/admin/mcp-servers/{sid}",
+            json={"url": "https://orig.example.com/sse#x"},
+        )
+        assert r2.status_code == 400, r2.text
+        assert storage.get_mcp_server(sid)["url"] == "https://orig.example.com/sse"
+
+    def test_flip_into_oauth_user_without_url_canonicalizes_stored_value(self, client, storage):
+        # A static row keeps its typed spelling; flipping it to oauth_user
+        # without re-sending ``url`` must still store the canonical form.
+        r = self._create(
+            client, "canon-flip", "https://MCP.Example.com:443/sse", auth_type="static"
+        )
+        assert r.status_code == 200, r.text
+        sid = r.json()["server_id"]
+        r2 = client.put(
+            f"/v1/api/admin/mcp-servers/{sid}",
+            json={"auth_type": "oauth_user", "oauth_client_id": "cli_flip"},
+        )
+        assert r2.status_code == 200, r2.text
+        assert storage.get_mcp_server(sid)["url"] == "https://mcp.example.com/sse"
+
+    def test_flip_into_oauth_user_without_url_rejects_fragment(self, client, storage):
+        r = self._create(
+            client, "canon-flip-frag", "https://mcp.example.com/sse#frag", auth_type="static"
+        )
+        assert r.status_code == 200, r.text
+        sid = r.json()["server_id"]
+        r2 = client.put(
+            f"/v1/api/admin/mcp-servers/{sid}",
+            json={"auth_type": "oauth_user", "oauth_client_id": "cli_flip"},
+        )
+        assert r2.status_code == 400, r2.text
+        row = storage.get_mcp_server(sid)
+        assert row["auth_type"] == "static"
+        assert row["url"] == "https://mcp.example.com/sse#frag"
 
 
 class TestDeleteMcpServer:
@@ -2491,8 +2711,8 @@ class TestInternalModelAuthCacheInvalidateEndpoint:
             routes=_routes_with_internal(),
             middleware=[Middleware(_InjectServiceAuthMiddleware)],
         )
-        app.state.mcp_client = MagicMock()
-        app.state.mcp_client.invalidate_model_mint_memo_sync.return_value = 2
+        app.state.model_token_client = MagicMock()
+        app.state.model_token_client.invalidate_model_mint_memo_sync.return_value = 2
         client = TestClient(app, raise_server_exceptions=False)
 
         response = client.post(
@@ -2502,7 +2722,7 @@ class TestInternalModelAuthCacheInvalidateEndpoint:
 
         assert response.status_code == 200
         assert response.json() == {"status": "ok", "evicted": 2}
-        app.state.mcp_client.invalidate_model_mint_memo_sync.assert_called_once_with(
+        app.state.model_token_client.invalidate_model_mint_memo_sync.assert_called_once_with(
             user_id="user-x",
             server_prefix="__model_obo__:",
         )
@@ -2512,7 +2732,7 @@ class TestInternalModelAuthCacheInvalidateEndpoint:
             routes=_routes_with_internal(),
             middleware=[Middleware(_InjectAuthMiddleware)],
         )
-        app.state.mcp_client = MagicMock()
+        app.state.model_token_client = MagicMock()
         client = TestClient(app, raise_server_exceptions=False)
 
         response = client.post(
@@ -2521,7 +2741,7 @@ class TestInternalModelAuthCacheInvalidateEndpoint:
         )
 
         assert response.status_code == 403
-        app.state.mcp_client.invalidate_model_mint_memo_sync.assert_not_called()
+        app.state.model_token_client.invalidate_model_mint_memo_sync.assert_not_called()
 
     @pytest.mark.parametrize("body", [{}, {"user_id": ""}, {"user_id": "bad\nid"}])
     def test_invalid_user_id_is_rejected(self, body: dict[str, str]) -> None:
@@ -2529,7 +2749,7 @@ class TestInternalModelAuthCacheInvalidateEndpoint:
             routes=_routes_with_internal(),
             middleware=[Middleware(_InjectServiceAuthMiddleware)],
         )
-        app.state.mcp_client = MagicMock()
+        app.state.model_token_client = MagicMock()
         client = TestClient(app, raise_server_exceptions=False)
 
         response = client.post(
@@ -2538,7 +2758,7 @@ class TestInternalModelAuthCacheInvalidateEndpoint:
         )
 
         assert response.status_code == 400
-        app.state.mcp_client.invalidate_model_mint_memo_sync.assert_not_called()
+        app.state.model_token_client.invalidate_model_mint_memo_sync.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -3348,7 +3568,6 @@ class TestEnsureConsoleMcpClient:
             create.assert_called_once_with(
                 "/etc/turnstone/mcp.json",
                 storage=app.state.auth_storage,
-                required=False,
             )
             inst = create.return_value
             assert app.state.mcp_client is inst
@@ -3357,18 +3576,20 @@ class TestEnsureConsoleMcpClient:
             inst.reconcile_sync.assert_called_once_with(app.state.auth_storage)
             assert out is inst.reconcile_sync.return_value
 
-    def test_dynamic_model_auth_requires_manager_without_mcp_servers(self):
+    def test_dynamic_model_auth_does_not_require_an_mcp_manager(self):
         from unittest.mock import patch
 
-        with patch("turnstone.core.mcp_client.create_mcp_client") as create:
-            app = self._app(dynamic_model_auth=True)
-            _ensure_console_mcp_client(app)
+        from turnstone.core.model_oauth import get_model_token_client
 
-        create.assert_called_once_with(
-            None,
-            storage=app.state.auth_storage,
-            required=True,
-        )
+        with patch("turnstone.core.mcp_client.create_mcp_client", return_value=None) as create:
+            app = self._app(dynamic_model_auth=True)
+            client = get_model_token_client(app.state)
+            result = _ensure_console_mcp_client(app)
+
+        create.assert_called_once_with(None, storage=app.state.auth_storage)
+        assert result == {"skipped": "no MCP servers configured"}
+        assert getattr(app.state, "mcp_client", None) is None
+        assert get_model_token_client(app.state) is client
 
     def test_nothing_configured_skips(self):
         """create_mcp_client returning None (no DB rows, no file config)
@@ -3382,11 +3603,11 @@ class TestEnsureConsoleMcpClient:
         assert getattr(app.state, "mcp_client", None) is None
 
     def test_concurrent_triggers_construct_exactly_once(self):
-        """Two rapid triggers with no manager built must construct exactly
-        ONE manager — the module lock serializes them; the loser of an
-        unserialized race would leak its mcp-loop thread and connections
-        (the node's internal_mcp_reload has this latent race, #873; the
-        console must not)."""
+        """Two rapid triggers with no manager built must construct exactly one manager.
+
+        The module lock prevents an orphaned manager from leaking its event-loop thread and
+        connections.
+        """
         import time
         from concurrent.futures import ThreadPoolExecutor
         from unittest.mock import patch

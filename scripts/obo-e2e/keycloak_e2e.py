@@ -48,20 +48,20 @@ from typing import Any
 
 import httpx
 
-from turnstone.core.mcp_crypto import (
-    MCPTokenCipher,
-    MCPTokenCipherConfig,
-    MCPTokenStore,
-)
-from turnstone.core.mcp_oauth import (
-    get_obo_access_token_classified,
+from turnstone.core.mcp_crypto import MCPTokenStore
+from turnstone.core.mcp_oauth import get_obo_access_token_classified
+from turnstone.core.model_oauth import (
     mint_obo_access_token,
     model_mint_refusal_cause,
     model_obo_cache_server,
     model_obo_cause_key,
 )
-from turnstone.core.oidc import OIDCConfig
+from turnstone.core.oauth.context import OAuthContext
+from turnstone.core.oauth.http import json_http_client
+from turnstone.core.oauth.oidc import OIDCConfig
+from turnstone.core.oauth.runtime import OAuthRuntime, shutdown_oauth_runtime
 from turnstone.core.storage._sqlite import SQLiteBackend
+from turnstone.core.token_store.crypto import TokenCipher, TokenCipherConfig
 
 USER = "e2e-user"
 RESULTS: list[tuple[str, str]] = []
@@ -94,6 +94,13 @@ class _CountingClient:
     def __init__(self, inner: httpx.AsyncClient) -> None:
         self._inner = inner
         self.posts = 0
+
+    @property
+    def is_closed(self) -> bool:
+        return self._inner.is_closed
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
 
     async def post(self, *args: Any, **kwargs: Any) -> httpx.Response:
         self.posts += 1
@@ -137,7 +144,7 @@ async def _run(cfg: dict[str, str], refresh_token: str) -> None:
     from cryptography.fernet import Fernet
 
     raw = base64.urlsafe_b64decode(Fernet.generate_key())
-    store = MCPTokenStore(storage, MCPTokenCipher(MCPTokenCipherConfig(keys=(raw,))), node_id="e2e")
+    store = MCPTokenStore(storage, TokenCipher(TokenCipherConfig(keys=(raw,))), node_id="e2e")
     oidc_config = OIDCConfig(
         enabled=True,
         issuer=issuer,
@@ -161,16 +168,14 @@ async def _run(cfg: dict[str, str], refresh_token: str) -> None:
     if cfg.get("AUD_C"):
         _seed(storage, "kc-c", cfg["AUD_C"], None)  # no audience scope → unconsented
 
-    inner = httpx.AsyncClient(timeout=20.0)
-    client = _CountingClient(inner)
-    app_state = SimpleNamespace(
-        auth_storage=storage,
-        mcp_token_store=store,
-        oidc_config=oidc_config,
-        obo_http_client=client,
-        mcp_oauth_refresh_locks={},
-        mcp_oauth_refresh_backoff={},
-    )
+    # The production client factory, so the run proves the wire posture the
+    # console and nodes actually use (JSON-preferring Accept) against a live IdP.
+    context = OAuthContext(storage=storage, token_store=store, oidc_config=oidc_config)
+    runtime = OAuthRuntime(context, client_factory=lambda: _CountingClient(json_http_client(20.0)))
+    context.runtime = runtime
+    runtime.start()
+    client = context.http_client
+    app_state = SimpleNamespace(auth_storage=storage, oauth_context=context)
     try:
         # E1 — rfc8693 mint (refresh grant → token exchange) for audience A.
         r = await get_obo_access_token_classified(
@@ -178,7 +183,7 @@ async def _run(cfg: dict[str, str], refresh_token: str) -> None:
         )
         if r.kind == "token" and r.token:
             ok, aud = aud_carries(r.token, cfg["AUD_A"])
-            row = storage.get_mcp_user_token(USER, "kc-a")
+            row = storage.get_oauth_token(USER, "kc-a")
             cache_ok = row is not None and row["refresh_token_ct"] is None
             record(
                 "VERIFIED" if ok and cache_ok else "FAILED",
@@ -299,7 +304,7 @@ async def _run(cfg: dict[str, str], refresh_token: str) -> None:
             scopes=cfg.get("SCOPE_A", ""),
             grant_leg="rfc8693",
         )
-        cache_row = storage.get_mcp_user_token(USER, model_obo_cache_server("model-a"))
+        cache_row = storage.get_oauth_token(USER, model_obo_cache_server("model-a"))
         if m1:
             record(
                 "VERIFIED"
@@ -336,6 +341,61 @@ async def _run(cfg: dict[str, str], refresh_token: str) -> None:
             f"kc_calls={client.posts - posts_before} (want 0) cause={m3_cause!r}",
         )
     finally:
+        await asyncio.to_thread(shutdown_oauth_runtime, app_state)
+
+
+class _RecordingGet:
+    """Duck-typed GET client that records every URL discovery fetches."""
+
+    def __init__(self, inner: httpx.AsyncClient) -> None:
+        self._inner = inner
+        self.urls: list[str] = []
+
+    async def get(self, url: Any, *args: Any, **kwargs: Any) -> httpx.Response:
+        self.urls.append(str(url))
+        return await self._inner.get(url, *args, **kwargs)
+
+
+async def _discovery_probe(cfg: dict[str, str]) -> None:
+    """D1 — AS metadata discovery against the realm issuer, a path-bearing issuer.
+
+    A realm issuer carries a path, which is the shape that failed before
+    this branch. Discovery must resolve it, land on a document that
+    advertises S256, and report the endpoints of that realm. The realm is
+    loopback, which the SSRF check admits as the development lane, so no
+    allowance is patched in.
+    """
+    import time
+
+    from turnstone.core.mcp_oauth import _DISCOVERY_TOTAL_BUDGET, _fetch_as_metadata
+
+    issuer = cfg["KC_ISSUER"]
+    want_token_endpoint = issuer.rstrip("/") + "/protocol/openid-connect/token"
+    inner = json_http_client(20.0)
+    recorder = _RecordingGet(inner)
+    try:
+        try:
+            meta = await _fetch_as_metadata(
+                issuer,
+                http_client=recorder,  # type: ignore[arg-type]
+                trusted_hosts=frozenset(),
+                deadline=time.monotonic() + _DISCOVERY_TOTAL_BUDGET,
+            )
+        except Exception as exc:
+            record(
+                "FAILED", f"D1 AS discovery: {type(exc).__name__}: {exc} fetched={recorder.urls}"
+            )
+            return
+        resolved = recorder.urls[-1] if recorder.urls else None
+        s256 = "S256" in meta.code_challenge_methods_supported
+        ok = meta.token_endpoint == want_token_endpoint and s256 and meta.issuer == issuer
+        record(
+            "VERIFIED" if ok else "FAILED",
+            f"D1 AS discovery for a path-bearing issuer: token_endpoint={meta.token_endpoint} "
+            f"want={want_token_endpoint} issuer_ok={meta.issuer == issuer} s256={s256} "
+            f"document={resolved} probes={len(recorder.urls)}",
+        )
+    finally:
         await inner.aclose()
 
 
@@ -360,6 +420,7 @@ def main() -> int:
     refresh_token = _password_login(cfg)
 
     asyncio.run(_run(cfg, refresh_token))
+    asyncio.run(_discovery_probe(cfg))
 
     print("\n=== summary ===")
     for status, msg in RESULTS:

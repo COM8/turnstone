@@ -29,8 +29,9 @@ import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import httpx
 from sse_starlette import EventSourceResponse
@@ -47,6 +48,12 @@ from turnstone.console.coordinator_alias import resolve_coordinator_alias
 from turnstone.console.coordinator_client import _serialize_messages, load_task_envelope
 from turnstone.console.metrics import ConsoleMetrics
 from turnstone.console.router import ConsoleRouter
+from turnstone.console.schedule_timing import (
+    compute_next_run,
+    next_cron_runs,
+    no_next_run_reason,
+    resolve_zone,
+)
 from turnstone.core.audit import record_audit
 from turnstone.core.auth import (
     AUTH_COOKIE_CONSOLE,
@@ -58,9 +65,10 @@ from turnstone.core.auth import (
     require_permission,
 )
 from turnstone.core.deadline import DeadlineExceededError, run_with_deadline
-from turnstone.core.mcp_crypto import STARTUP_KEY_REQUIRED_HINT, is_user_scoped_auth
+from turnstone.core.mcp_oauth import is_user_scoped_auth
 from turnstone.core.memory import get_workstream_display_names
 from turnstone.core.metacognition import field_str, sanitize_display
+from turnstone.core.model_oauth import get_model_token_client
 from turnstone.core.model_registry import (
     APP_IDENTITY_MODEL_AUTH_MODES,
     DYNAMIC_MODEL_AUTH_MODES,
@@ -74,6 +82,9 @@ from turnstone.core.model_registry import (
     strip_control_characters,
 )
 from turnstone.core.model_registry import MODEL_AUTH_MODES as _MODEL_AUTH_MODES
+from turnstone.core.node_affinity import NodeAffinityError, requested_node_requirement
+from turnstone.core.oauth.context import oauth_context
+from turnstone.core.oauth.runtime import shutdown_oauth_runtime
 from turnstone.core.project_access import fold_role_permissions
 from turnstone.core.rendezvous import NoAvailableNodeError, NodeRef
 from turnstone.core.rerank_calibrate import canonical_caps_value
@@ -110,6 +121,7 @@ from turnstone.core.session_routes import (
 from turnstone.core.skill_field_validation import SKILL_RUNTIME_CONFIG_FIELDS
 from turnstone.core.skill_kind import SkillKind
 from turnstone.core.skill_parser import MAX_SKILL_DESCRIPTION_LEN
+from turnstone.core.token_store.crypto import STARTUP_KEY_REQUIRED_HINT
 from turnstone.core.web_helpers import (
     RevalidatingStaticFiles,
     is_safe_static_asset_path,
@@ -129,6 +141,7 @@ if TYPE_CHECKING:
 
     from starlette.requests import Request
 
+    from turnstone.core.mcp_crypto import MCPTokenStore
     from turnstone.core.session import ChatSession
     from turnstone.core.session_manager import SessionManager
     from turnstone.core.storage._protocol import StorageBackend
@@ -247,6 +260,11 @@ _VALID_NODE_ID = re.compile(r"^[a-zA-Z0-9._-]+$")
 _VALID_WS_ID_RE = re.compile(r"^[a-f0-9]{1,64}$")
 _VALID_CREATE_WS_ID_RE = re.compile(r"^[a-f0-9]{32}$")
 _MAX_ROUTE_RESUME_LEN = 256
+# The schedule API keeps this many characters (code points) of a task's
+# initial message and of its name.  The console launcher and the admin shelf
+# mirror the values; tests/test_schedule_api.py keeps them in step.
+SCHEDULE_MESSAGE_MAX_CHARS = 4096
+SCHEDULE_NAME_MAX_CHARS = 256
 _GENERATED_WS_ID_COLLISION_RETRY_CAP = 3
 
 # Client timeout for the REST proxy pool (BOTH constructions: startup and
@@ -1441,7 +1459,7 @@ async def cluster_events_sse(request: Request) -> Response:
     # Per-connection private-project tenancy — see _ClusterTenancyFilter.
     tenancy = _ClusterTenancyFilter(WorkstreamProjectVisibility.for_request(request))
 
-    async def event_generator() -> AsyncGenerator[dict[str, str], None]:
+    async def event_generator() -> AsyncGenerator[dict[str, str]]:
         loop = asyncio.get_running_loop()
         try:
             # Atomic snapshot+register — no event gap possible.
@@ -1831,14 +1849,25 @@ async def create_workstream(request: Request) -> JSONResponse:
     auth = getattr(getattr(request, "state", None), "auth_result", None)
     uid: str = getattr(auth, "user_id", "") or ""
 
-    # Pool — pick any available node
-    if node_id == "pool":
-        node_id = _pick_best_node(collector)
-        if not node_id:
-            return JSONResponse({"error": "No reachable nodes available"}, status_code=503)
+    try:
+        explicit_required = requested_node_requirement(
+            body.get("required_node_id"), node_id if node_id not in {"", "auto", "pool"} else None
+        )
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    source_row = await _resolve_fork_source(request, body)
+    if isinstance(source_row, JSONResponse):
+        return source_row
+    if source_row is not None:
+        resume_ws = body["resume_ws"]
+    effective_required = explicit_required or (
+        source_row.get("required_node_id") if source_row else None
+    )
+    if effective_required:
+        node_id = effective_required
 
-    # Auto-select node by most available capacity
-    if not node_id or node_id == "auto":
+    # Automatic placement is a mode only when no node identity is required.
+    if not effective_required and node_id in {"", "auto", "pool"}:
         node_id = _pick_best_node(collector)
         if not node_id:
             return JSONResponse({"error": "No reachable nodes available"}, status_code=503)
@@ -1846,6 +1875,9 @@ async def create_workstream(request: Request) -> JSONResponse:
     # Validate node exists and get its URL
     detail = collector.get_node_detail(node_id)
     if not detail:
+        if effective_required:
+            error = NodeAffinityError(effective_required, unavailable=True)
+            return JSONResponse(error.as_dict(), status_code=error.status_code)
         return JSONResponse({"error": "Node not found"}, status_code=404)
 
     server_url = detail.get("server_url", "")
@@ -1860,6 +1892,8 @@ async def create_workstream(request: Request) -> JSONResponse:
         "skill": skill,
         "persona": persona,
         "resume_ws": resume_ws,
+        "resume_ws_exact": bool(resume_ws),
+        "required_node_id": explicit_required,
         "user_id": uid,
         "project_id": project_id,
     }
@@ -1887,9 +1921,8 @@ async def create_workstream(request: Request) -> JSONResponse:
         log.warning("Workstream dispatch to %s failed: %s", node_id, exc)
         return _dispatch_failed(node_id)
 
-    # The node is the authoritative require_project gate. Surface ONLY its
-    # coded require_project 400 to the operator; mask every OTHER node outcome
-    # as an opaque 502. Rationale (do not "simplify" by re-emitting the node
+    # Preserve the coded project-required and wrong-executor refusals. Mask
+    # other node failures as an opaque 502. Rationale (do not "simplify" by re-emitting the node
     # status/body generically):
     #   * a node 401 re-emitted here trips authFetch's reactive refresh +
     #     force-logout, dumping a VALID operator to the login overlay and
@@ -1936,6 +1969,17 @@ async def create_workstream(request: Request) -> JSONResponse:
         )
 
     from turnstone.core.auth import REQUIRE_PROJECT_CODE, REQUIRE_PROJECT_ERROR
+
+    if node_body and node_body.get("code") == "wrong_execution_node" and resp.status_code == 409:
+        # Use validated canonical fields, keeping the node's arbitrary error
+        # text behind the existing dispatch boundary.
+        try:
+            required = requested_node_requirement(node_body.get("required_node_id"))
+        except ValueError:
+            required = None
+        if required:
+            error = NodeAffinityError(required)
+            return JSONResponse(error.as_dict(), status_code=error.status_code)
 
     if (
         resp.status_code == 400
@@ -1996,26 +2040,19 @@ async def route_create(request: Request) -> Response:
     if err is not None:
         return _record_route(request, "create", 403, t0, err)
     router: ConsoleRouter | None = request.app.state.router
-    ring_ready = router is not None and router.is_ready()
-    if not ring_ready:
-        # Router cache empty — the collector hasn't published a
-        # services list yet.  One-shot refresh off the event loop
-        # before giving up.
-        if router is not None:
-            await asyncio.to_thread(router.refresh_cache)
-            ring_ready = router.is_ready()
-        if not ring_ready:
-            return _record_route(
-                request,
-                "create",
-                503,
-                t0,
-                JSONResponse(
-                    {"error": "Cluster routing not initialized"},
-                    status_code=503,
-                ),
-            )
-    assert router is not None
+    if router is None:
+        return _record_route(
+            request,
+            "create",
+            503,
+            t0,
+            JSONResponse(
+                {"error": "Cluster routing not initialized"},
+                status_code=503,
+            ),
+        )
+    if not router.is_ready():
+        await asyncio.to_thread(router.refresh_cache)
 
     raw_content_type = request.headers.get("content-type") or ""
     is_multipart = raw_content_type.lower().startswith("multipart/form-data")
@@ -2027,6 +2064,8 @@ async def route_create(request: Request) -> Response:
     # coordinator's spawn_workstream tool especially) can explain why a
     # given node was chosen.  Set on every branch below.
     routing_strategy = "rendezvous"
+    multipart_fork: dict[str, Any] | None = None
+    meta: dict[str, Any] = {}
 
     if is_multipart:
         # Multipart: caller must pass ws_id as a query param. Parse only the
@@ -2060,13 +2099,14 @@ async def route_create(request: Request) -> Response:
         try:
             form = await request.form()
             meta_raw = form.get("meta")
-            meta = json.loads(meta_raw) if isinstance(meta_raw, str) else None
+            parsed_meta = json.loads(meta_raw) if isinstance(meta_raw, str) else None
+            has_files = any(not isinstance(value, str) for value in form.values())
         except Exception:
-            meta = None
+            parsed_meta = None
         finally:
             if form is not None:
                 await form.close()
-        if not isinstance(meta, dict) or meta.get("ws_id") != ws_id:
+        if not isinstance(parsed_meta, dict) or parsed_meta.get("ws_id") != ws_id:
             return _record_route(
                 request,
                 "create",
@@ -2077,8 +2117,50 @@ async def route_create(request: Request) -> Response:
                     status_code=400,
                 ),
             )
+        meta = parsed_meta
+        if meta.get("resume_ws"):
+            if has_files:
+                return _record_route(
+                    request,
+                    "create",
+                    400,
+                    t0,
+                    JSONResponse(
+                        {
+                            "error": "Attachments cannot be combined with resume_ws; fork first, then upload"
+                        },
+                        status_code=400,
+                    ),
+                )
+            # With no uploads there is no binary framing to preserve. Route
+            # metadata-only forks through the common JSON path, which resolves
+            # the exact source and inherits its execution requirement.
+            multipart_fork = meta
+            is_multipart = False
+
+    if is_multipart:
         try:
-            ref = router.route(ws_id)
+            required = requested_node_requirement(
+                meta.get("required_node_id"), meta.get("target_node")
+            )
+        except ValueError as exc:
+            return _record_route(
+                request, "create", 400, t0, JSONResponse({"error": str(exc)}, status_code=400)
+            )
+        try:
+            ref = (
+                router.required_node(required)
+                if required
+                else await _request_route(request, router, ws_id)
+            )
+        except NodeAffinityError as exc:
+            return _record_route(
+                request,
+                "create",
+                exc.status_code,
+                t0,
+                JSONResponse(exc.as_dict(), status_code=exc.status_code),
+            )
         except NoAvailableNodeError:
             return _record_route(
                 request,
@@ -2093,7 +2175,7 @@ async def route_create(request: Request) -> Response:
         # Multipart callers pre-allocate a fresh destination id. Placement is
         # ordinary rendezvous over that id; ``resume`` is reserved for the JSON
         # atomic-fork path keyed by its source workstream.
-        routing_strategy = "rendezvous"
+        routing_strategy = "target_node" if required else "rendezvous"
         # Forward the raw header verbatim — the multipart `boundary=` parameter
         # is case-sensitive and must match the bytes in the body exactly.
         upstream_headers = {**headers, "Content-Type": raw_content_type}
@@ -2115,7 +2197,9 @@ async def route_create(request: Request) -> Response:
                 ),
             )
     else:
-        parsed_body = await read_json_or_400(request)
+        parsed_body = (
+            multipart_fork if multipart_fork is not None else await read_json_or_400(request)
+        )
         if isinstance(parsed_body, JSONResponse):
             return _record_route(request, "create", parsed_body.status_code, t0, parsed_body)
         body = parsed_body
@@ -2131,6 +2215,16 @@ async def route_create(request: Request) -> Response:
                 )
 
         resume_ws = body.get("resume_ws", "")
+        resume_ws_exact = body.get("resume_ws_exact", False)
+        if not isinstance(resume_ws_exact, bool) or (resume_ws_exact and not resume_ws):
+            message = (
+                "resume_ws_exact must be a boolean"
+                if not isinstance(resume_ws_exact, bool)
+                else "resume_ws_exact requires resume_ws"
+            )
+            return _record_route(
+                request, "create", 400, t0, JSONResponse({"error": message}, status_code=400)
+            )
         target_node = body.get("target_node", "")
         requested_ws_id = body.get("ws_id", "")
         if resume_ws and len(resume_ws) > _MAX_ROUTE_RESUME_LEN:
@@ -2163,82 +2257,53 @@ async def route_create(request: Request) -> Response:
                 JSONResponse({"error": "invalid ws_id format"}, status_code=400),
             )
 
-        # ``resume_ws`` supports saved aliases, but rendezvous placement needs
-        # the canonical source id. Resolve before choosing a node and forward
-        # the canonical value so the router and node operate on one identity.
-        if resume_ws:
-            storage, storage_err = require_storage_or_503(request)
-            if storage_err is not None:
-                return _record_route(
-                    request,
-                    "create",
-                    storage_err.status_code,
-                    t0,
-                    storage_err,
-                )
-            try:
-                # Keep the node and console on one precedence rule. A full
-                # workstream id is already canonical when that exact row
-                # exists; only fall back to alias-first resolution when it
-                # does not. Otherwise an alias equal to another row's 32-hex
-                # id can redirect the routed fork before it reaches the node.
-                exact_row = (
-                    await asyncio.to_thread(storage.get_workstream, resume_ws)
-                    if _VALID_CREATE_WS_ID_RE.fullmatch(resume_ws)
-                    else None
-                )
-                canonical_resume = (
-                    resume_ws
-                    if exact_row is not None
-                    else await asyncio.to_thread(storage.resolve_workstream, resume_ws)
-                )
-            except Exception:
-                log.warning(
-                    "route_create.resume_lookup_failed source=%s",
-                    resume_ws[:32],
-                    exc_info=True,
-                )
-                return _record_route(
-                    request,
-                    "create",
-                    503,
-                    t0,
-                    JSONResponse({"error": "Storage not available"}, status_code=503),
-                )
-            if not canonical_resume:
-                return _record_route(
-                    request,
-                    "create",
-                    404,
-                    t0,
-                    JSONResponse({"error": "Workstream not found"}, status_code=404),
-                )
-            body["resume_ws"] = canonical_resume
-            resume_ws = canonical_resume
+        source_row = await _resolve_fork_source(request, body)
+        if isinstance(source_row, JSONResponse):
+            return _record_route(request, "create", source_row.status_code, t0, source_row)
+        resume_ws = body.get("resume_ws", "")
+        try:
+            explicit_required = requested_node_requirement(
+                body.get("required_node_id"), target_node
+            )
+        except ValueError as exc:
+            return _record_route(
+                request, "create", 400, t0, JSONResponse({"error": str(exc)}, status_code=400)
+            )
+        # Inheritance is resolved again at the node's authorized source read.
+        # Forward only explicit intent, so a stale console snapshot cannot
+        # turn an inherited requirement into an explicit policy override.
+        body["required_node_id"] = explicit_required
+        effective_required = explicit_required or (
+            source_row.get("required_node_id") if source_row else None
+        )
 
         fixed_ws_id = bool(requested_ws_id)
         try:
-            if requested_ws_id:
-                # A caller-selected destination is authoritative. Do not
-                # overwrite it for a target hint or a fork; place it through
-                # the same rendezvous path used for generated destinations.
-                ref = router.route(requested_ws_id)
+            if effective_required:
+                ref = router.required_node(effective_required)
+                if not requested_ws_id and not resume_ws:
+                    ws_id = secrets.token_hex(16)
+                    body["ws_id"] = ws_id
+                pin = bool(explicit_required)
+                routing_strategy = "target_node" if explicit_required else "resume"
+            elif requested_ws_id:
+                ref = await _request_route(request, router, requested_ws_id)
                 routing_strategy = "rendezvous"
             elif resume_ws:
-                ref = router.route(resume_ws)
+                ref = await _request_route(request, router, resume_ws)
                 routing_strategy = "resume"
-            elif target_node:
-                # Brute-force HRW search can take up to _GENERATE_ATTEMPT_CAP
-                # iterations for skewed weights; off the event loop.
-                ws_id = await asyncio.to_thread(router.generate_ws_id_for_node, target_node)
-                body["ws_id"] = ws_id
-                ref = router.route(ws_id)
-                pin = True
-                routing_strategy = "target_node"
             else:
                 ws_id = secrets.token_hex(16)
                 body["ws_id"] = ws_id
-                ref = router.route(ws_id)
+                ref = await _request_route(request, router, ws_id)
+        except NodeAffinityError as exc:
+            return _record_route(
+                request,
+                "create",
+                exc.status_code,
+                t0,
+                JSONResponse(exc.as_dict(), status_code=exc.status_code),
+            )
         except NoAvailableNodeError:
             return _record_route(
                 request,
@@ -2275,19 +2340,34 @@ async def route_create(request: Request) -> Response:
             # ordinary generated-id contract here: an atomic registration
             # collision draws another id, while a caller-selected id remains
             # authoritative and returns the node's 409 unchanged.
+            try:
+                collision = resp.status_code == 409 and resp.json() == {
+                    "error": "Workstream already exists"
+                }
+            except ValueError:
+                collision = False
             if (
-                resp.status_code == 409
+                collision
                 and not resume_ws
                 and not fixed_ws_id
                 and collision_retries < _GENERATED_WS_ID_COLLISION_RETRY_CAP
             ):
                 collision_retries += 1
                 try:
-                    if target_node:
-                        ws_id = await asyncio.to_thread(router.generate_ws_id_for_node, target_node)
-                    else:
-                        ws_id = secrets.token_hex(16)
-                    ref = router.route(ws_id)
+                    ws_id = secrets.token_hex(16)
+                    ref = (
+                        router.required_node(effective_required)
+                        if effective_required
+                        else await _request_route(request, router, ws_id)
+                    )
+                except NodeAffinityError as exc:
+                    return _record_route(
+                        request,
+                        "create",
+                        exc.status_code,
+                        t0,
+                        JSONResponse(exc.as_dict(), status_code=exc.status_code),
+                    )
                 except NoAvailableNodeError:
                     return _record_route(
                         request,
@@ -2311,6 +2391,7 @@ async def route_create(request: Request) -> Response:
                 and not pin
                 and not resume_ws
                 and not fixed_ws_id
+                and router.node_count() > 1
             ):
                 capacity_retried = True
                 failed_node = ref.node_id
@@ -2318,7 +2399,17 @@ async def route_create(request: Request) -> Response:
                 for _ in range(10):
                     ws_id = secrets.token_hex(16)
                     try:
-                        ref = router.route(ws_id)
+                        if router.rendezvous_node(ws_id).node_id == failed_node:
+                            continue
+                        ref = await _request_route(request, router, ws_id)
+                    except NodeAffinityError as exc:
+                        return _record_route(
+                            request,
+                            "create",
+                            exc.status_code,
+                            t0,
+                            JSONResponse(exc.as_dict(), status_code=exc.status_code),
+                        )
                     except NoAvailableNodeError:
                         break
                     if ref.node_id != failed_node:
@@ -2439,23 +2530,19 @@ async def route_attachment_proxy(request: Request) -> Response:
     method = "attach"
     t0 = time.monotonic()
     router: ConsoleRouter | None = request.app.state.router
-    ring_ready = router is not None and router.is_ready()
-    if not ring_ready:
-        if router is not None:
-            await asyncio.to_thread(router.refresh_cache)
-            ring_ready = router.is_ready()
-        if not ring_ready:
-            return _record_route(
-                request,
-                method,
-                503,
-                t0,
-                JSONResponse(
-                    {"error": "Cluster routing not initialized"},
-                    status_code=503,
-                ),
-            )
-    assert router is not None
+    if router is None:
+        return _record_route(
+            request,
+            method,
+            503,
+            t0,
+            JSONResponse(
+                {"error": "Cluster routing not initialized"},
+                status_code=503,
+            ),
+        )
+    if not router.is_ready():
+        await asyncio.to_thread(router.refresh_cache)
 
     ws_id = request.path_params.get("ws_id", "").strip()
     if not ws_id:
@@ -2467,7 +2554,15 @@ async def route_attachment_proxy(request: Request) -> Response:
             JSONResponse({"error": "ws_id required"}, status_code=400),
         )
     try:
-        ref = router.route(ws_id)
+        ref = await _request_route(request, router, ws_id)
+    except NodeAffinityError as exc:
+        return _record_route(
+            request,
+            method,
+            exc.status_code,
+            t0,
+            JSONResponse(exc.as_dict(), status_code=exc.status_code),
+        )
     except (NoAvailableNodeError, ValueError):
         return _record_route(
             request,
@@ -2581,23 +2676,19 @@ async def route_proxy(request: Request) -> Response:
         if err is not None:
             return _record_route(request, verb, 403, t0, err)
     router: ConsoleRouter | None = request.app.state.router
-    ring_ready = router is not None and router.is_ready()
-    if not ring_ready:
-        if router is not None:
-            await asyncio.to_thread(router.refresh_cache)
-            ring_ready = router.is_ready()
-        if not ring_ready:
-            return _record_route(
-                request,
-                verb,
-                503,
-                t0,
-                JSONResponse(
-                    {"error": "Cluster routing not initialized"},
-                    status_code=503,
-                ),
-            )
-    assert router is not None
+    if router is None:
+        return _record_route(
+            request,
+            verb,
+            503,
+            t0,
+            JSONResponse(
+                {"error": "Cluster routing not initialized"},
+                status_code=503,
+            ),
+        )
+    if not router.is_ready():
+        await asyncio.to_thread(router.refresh_cache)
 
     try:
         body = await request.json()
@@ -2648,7 +2739,15 @@ async def route_proxy(request: Request) -> Response:
             ),
         )
     try:
-        ref = router.route(ws_id)
+        ref = await _request_route(request, router, ws_id)
+    except NodeAffinityError as exc:
+        return _record_route(
+            request,
+            verb,
+            exc.status_code,
+            t0,
+            JSONResponse(exc.as_dict(), status_code=exc.status_code),
+        )
     except (NoAvailableNodeError, ValueError):
         return _record_route(
             request,
@@ -2697,10 +2796,18 @@ async def route_proxy(request: Request) -> Response:
         # stampede after a node churn doesn't N×-multiply DB reads.
         await asyncio.to_thread(router.force_refresh)
         try:
-            new_ref = router.route(ws_id)
+            new_ref = await _request_route(request, router, ws_id)
+        except NodeAffinityError as exc:
+            return _record_route(
+                request,
+                verb,
+                exc.status_code,
+                t0,
+                JSONResponse(exc.as_dict(), status_code=exc.status_code),
+            )
         except (NoAvailableNodeError, ValueError):
             new_ref = ref
-        if new_ref.node_id != ref.node_id:
+        if (new_ref.node_id, new_ref.url) != (ref.node_id, ref.url):
             try:
                 resp = await client.request(
                     http_method,
@@ -2749,23 +2856,19 @@ async def route_workstream_delete(request: Request) -> Response:
     """
     t0 = time.monotonic()
     router: ConsoleRouter | None = request.app.state.router
-    ring_ready = router is not None and router.is_ready()
-    if not ring_ready:
-        if router is not None:
-            await asyncio.to_thread(router.refresh_cache)
-            ring_ready = router.is_ready()
-        if not ring_ready:
-            return _record_route(
-                request,
-                "delete",
-                503,
-                t0,
-                JSONResponse(
-                    {"error": "Cluster routing not initialized"},
-                    status_code=503,
-                ),
-            )
-    assert router is not None
+    if router is None:
+        return _record_route(
+            request,
+            "delete",
+            503,
+            t0,
+            JSONResponse(
+                {"error": "Cluster routing not initialized"},
+                status_code=503,
+            ),
+        )
+    if not router.is_ready():
+        await asyncio.to_thread(router.refresh_cache)
 
     try:
         body = await request.json()
@@ -2788,7 +2891,15 @@ async def route_workstream_delete(request: Request) -> Response:
             JSONResponse({"error": "ws_id required"}, status_code=400),
         )
     try:
-        ref = router.route(ws_id)
+        ref = await _request_route(request, router, ws_id)
+    except NodeAffinityError as exc:
+        return _record_route(
+            request,
+            "delete",
+            exc.status_code,
+            t0,
+            JSONResponse(exc.as_dict(), status_code=exc.status_code),
+        )
     except (NoAvailableNodeError, ValueError):
         return _record_route(
             request,
@@ -2830,27 +2941,88 @@ async def route_workstream_delete(request: Request) -> Response:
     )
 
 
+async def _resolve_fork_source(
+    request: Request, body: dict[str, Any]
+) -> dict[str, Any] | JSONResponse | None:
+    """Resolve and authorize saved history before exposing its node requirement."""
+    from turnstone.core.auth import WorkstreamProjectVisibility
+
+    source = body.get("resume_ws")
+    exact = body.get("resume_ws_exact", False)
+    if not isinstance(exact, bool):
+        return JSONResponse({"error": "resume_ws_exact must be a boolean"}, status_code=400)
+    if exact and not source:
+        return JSONResponse({"error": "resume_ws_exact requires resume_ws"}, status_code=400)
+    if not source:
+        return None
+    if not isinstance(source, str) or len(source) > 256:
+        return JSONResponse(
+            {"error": "resume_ws must be a string of at most 256 characters"}, status_code=400
+        )
+    storage, error = require_storage_or_503(request)
+    if error is not None:
+        return error
+    if storage is None:
+        return JSONResponse({"error": "Storage not available"}, status_code=503)
+    try:
+        row: dict[str, Any] | None = None
+        if body.get("resume_ws_exact") or _VALID_CREATE_WS_ID_RE.fullmatch(source):
+            row = await asyncio.to_thread(storage.get_workstream, source)
+        if row is None and not body.get("resume_ws_exact"):
+            canonical = await asyncio.to_thread(storage.resolve_workstream, source)
+            row = await asyncio.to_thread(storage.get_workstream, canonical) if canonical else None
+        visibility = WorkstreamProjectVisibility.for_request(request, storage=storage)
+        if (
+            row is None
+            or row.get("state") in {"creating", "deleted"}
+            or not await asyncio.to_thread(
+                visibility.ws_visible,
+                row.get("project_id") or "",
+                ws_owner=row.get("user_id") or "",
+            )
+        ):
+            return JSONResponse({"error": "Workstream not found"}, status_code=404)
+    except Exception:
+        log.warning("route_create.resume_lookup_failed", exc_info=True)
+        return JSONResponse({"error": "Storage not available"}, status_code=503)
+    body["resume_ws"] = row["ws_id"]
+    body["resume_ws_exact"] = True
+    return row
+
+
+async def _request_route(request: Request, router: ConsoleRouter, ws_id: str) -> NodeRef:
+    """Resolve durable policy off-loop, with the request's history visibility."""
+    from turnstone.core.auth import WorkstreamProjectVisibility
+
+    visibility = WorkstreamProjectVisibility.for_request(
+        request, storage=getattr(request.app.state, "auth_storage", None)
+    )
+    return await asyncio.to_thread(
+        router.route,
+        ws_id,
+        can_read=lambda row: visibility.ws_visible(
+            row.get("project_id") or "", ws_owner=row.get("user_id") or ""
+        ),
+    )
+
+
 async def route_lookup(request: Request) -> JSONResponse:
     """GET /v1/api/route — look up which node owns a workstream."""
     t0 = time.monotonic()
     router: ConsoleRouter | None = request.app.state.router
-    ring_ready = router is not None and router.is_ready()
-    if not ring_ready:
-        if router is not None:
-            await asyncio.to_thread(router.refresh_cache)
-            ring_ready = router.is_ready()
-        if not ring_ready:
-            return _record_route(
-                request,
-                "route",
-                503,
-                t0,
-                JSONResponse(
-                    {"error": "Cluster routing not initialized"},
-                    status_code=503,
-                ),
-            )  # type: ignore[return-value]
-    assert router is not None
+    if router is None:
+        return _record_route(
+            request,
+            "route",
+            503,
+            t0,
+            JSONResponse(
+                {"error": "Cluster routing not initialized"},
+                status_code=503,
+            ),
+        )  # type: ignore[return-value]
+    if not router.is_ready():
+        await asyncio.to_thread(router.refresh_cache)
 
     ws_id = request.query_params.get("ws_id", "")
     if not ws_id:
@@ -2866,7 +3038,15 @@ async def route_lookup(request: Request) -> JSONResponse:
         )  # type: ignore[return-value]
 
     try:
-        ref = router.route(ws_id)
+        ref = await _request_route(request, router, ws_id)
+    except NodeAffinityError as exc:
+        return _record_route(
+            request,
+            "route",
+            exc.status_code,
+            t0,
+            JSONResponse(exc.as_dict(), status_code=exc.status_code),
+        )  # type: ignore[return-value]
     except NoAvailableNodeError:
         return _record_route(
             request,
@@ -2901,23 +3081,19 @@ async def route_workstream_live(request: Request) -> Response:
     """
     t0 = time.monotonic()
     router: ConsoleRouter | None = request.app.state.router
-    ring_ready = router is not None and router.is_ready()
-    if not ring_ready:
-        if router is not None:
-            await asyncio.to_thread(router.refresh_cache)
-            ring_ready = router.is_ready()
-        if not ring_ready:
-            return _record_route(
-                request,
-                "live",
-                503,
-                t0,
-                JSONResponse(
-                    {"error": "Cluster routing not initialized"},
-                    status_code=503,
-                ),
-            )
-    assert router is not None
+    if router is None:
+        return _record_route(
+            request,
+            "live",
+            503,
+            t0,
+            JSONResponse(
+                {"error": "Cluster routing not initialized"},
+                status_code=503,
+            ),
+        )
+    if not router.is_ready():
+        await asyncio.to_thread(router.refresh_cache)
 
     ws_id = request.path_params.get("ws_id", "").strip()
     if not ws_id:
@@ -2930,7 +3106,15 @@ async def route_workstream_live(request: Request) -> Response:
         )
 
     try:
-        ref = router.route(ws_id)
+        ref = await _request_route(request, router, ws_id)
+    except NodeAffinityError as exc:
+        return _record_route(
+            request,
+            "live",
+            exc.status_code,
+            t0,
+            JSONResponse(exc.as_dict(), status_code=exc.status_code),
+        )
     except (NoAvailableNodeError, ValueError):
         return _record_route(
             request,
@@ -2991,7 +3175,7 @@ async def route_workstream_live(request: Request) -> Response:
         # the original miss without another round trip.
         try:
             await asyncio.to_thread(router.force_refresh)
-            refreshed_ref = router.route(ws_id)
+            refreshed_ref = await _request_route(request, router, ws_id)
         except Exception:
             log.warning("route_workstream_live.refresh_failed ws=%s", ws_id[:8], exc_info=True)
             return _record_route(
@@ -3386,7 +3570,7 @@ async def _proxy_sse(
     if last_event_id_hdr is not None:
         upstream_headers["Last-Event-ID"] = last_event_id_hdr
 
-    async def raw_stream() -> AsyncGenerator[bytes, None]:
+    async def raw_stream() -> AsyncGenerator[bytes]:
         try:
             async with sse_client.stream(
                 "GET",
@@ -5282,6 +5466,7 @@ def _bootstrap_coord_subsystem(
         # Getter, not the instance: the console MCP ensure-helper can
         # (re)construct the manager after this bootstrap (#725).
         mcp_client_getter=lambda: getattr(app.state, "mcp_client", None),
+        model_token_client_getter=lambda: get_model_token_client(app.state),
     )
     coord_adapter = CoordinatorAdapter(
         collector=app.state.collector,
@@ -5477,7 +5662,7 @@ def _load_and_bootstrap_coord_subsystem(app: Starlette, storage: Any, config_sto
     coord_registry: Any | None = None
     try:
         try:
-            coord_registry = load_model_registry(storage=storage)
+            coord_registry = load_model_registry(storage=storage, detect_context_windows=True)
         except ValueError as exc:
             # No model rows configured.  Endpoint returns 503 with the
             # error text so admin sees remediation in the UI; the
@@ -5595,7 +5780,7 @@ def _teardown_partial_coord_subsystem(app: Any) -> None:
 
 
 @asynccontextmanager
-async def _lifespan(app: Starlette) -> AsyncGenerator[None, None]:
+async def _lifespan(app: Starlette) -> AsyncGenerator[None]:
     # Create async HTTP clients for proxy routes.  Auth headers are NOT baked
     # in — _proxy_auth_headers() injects a fresh token per-request so JWTs
     # auto-rotate via ServiceTokenManager instead of expiring after 1 hour.
@@ -5689,7 +5874,7 @@ async def _lifespan(app: Starlette) -> AsyncGenerator[None, None]:
     scheduler = getattr(app.state, "scheduler", None)
     if scheduler is not None:
         scheduler.start()
-    from turnstone.core.oidc import initialize_oidc_state
+    from turnstone.core.oauth.oidc import initialize_oidc_state
 
     await initialize_oidc_state(app.state)
 
@@ -5701,6 +5886,7 @@ async def _lifespan(app: Starlette) -> AsyncGenerator[None, None]:
     from turnstone.core.mcp_crypto import initialize_mcp_crypto_state
 
     initialize_mcp_crypto_state(app.state, node_id="console")
+    get_model_token_client(app.state)
 
     # Per-(user, server) OAuth flow state — long-lived HTTP client +
     # in-process refresh lock + metadata cache.
@@ -5831,9 +6017,6 @@ async def _lifespan(app: Starlette) -> AsyncGenerator[None, None]:
                 create_mcp_client,
                 config_store.get("mcp.config_path") or None,
                 storage=storage,
-                required=bool(
-                    app.state.coord_registry and app.state.coord_registry.has_dynamic_auth()
-                ),
             )
             if app.state.mcp_client is not None:
                 app.state.mcp_client.set_storage(storage)
@@ -5936,15 +6119,16 @@ async def _lifespan(app: Starlette) -> AsyncGenerator[None, None]:
             await asyncio.to_thread(_console_mcp_shutdown.shutdown)
         except Exception:
             log.debug("console.mcp_client_shutdown_failed", exc_info=True)
-    # Close in reverse order of initialization (mcp_oauth → mcp_crypto →
-    # oidc) per LIFO teardown discipline.
+    # Sessions, the coordinator registry and MCP manager have stopped. Drain
+    # OAuth before closing the token store and OIDC holder it depends on.
+    await asyncio.to_thread(shutdown_oauth_runtime, app.state)
     from turnstone.core.mcp_oauth import close_mcp_oauth_state
 
     await close_mcp_oauth_state(app.state)
     from turnstone.core.mcp_crypto import close_mcp_crypto_state
 
     close_mcp_crypto_state(app.state)
-    from turnstone.core.oidc import close_oidc_state
+    from turnstone.core.oauth.oidc import close_oidc_state
 
     await close_oidc_state(app.state)
     app.state.collector.stop()
@@ -6409,7 +6593,7 @@ async def admin_delete_oidc_identity(request: Request) -> JSONResponse:
     """DELETE /v1/api/admin/oidc-identities?issuer=...&subject=... — unlink OIDC identity."""
     from turnstone.core.audit import record_audit
     from turnstone.core.auth import require_permission
-    from turnstone.core.mcp_oauth import MODEL_OBO_CACHE_PREFIX
+    from turnstone.core.token_store.store import MODEL_OBO_CACHE_PREFIX
     from turnstone.core.web_helpers import require_storage_or_503
 
     storage, err = require_storage_or_503(request)
@@ -6441,7 +6625,7 @@ async def admin_delete_oidc_identity(request: Request) -> JSONResponse:
     user_id = identity["user_id"]
     credential_revoked = False
     obo_cache_purged = 0
-    token_store = getattr(request.app.state, "mcp_token_store", None)
+    token_store = oauth_context(request.app.state).token_store
     if token_store is not None:
         try:
             credential_revoked = bool(token_store.delete_oidc_credential(user_id, issuer))
@@ -6485,27 +6669,26 @@ async def admin_delete_oidc_identity(request: Request) -> JSONResponse:
                 exc_info=True,
             )
         for row in metadata:
-            server_name = str(row.get("server_name") or "")
-            if not server_name.startswith(MODEL_OBO_CACHE_PREFIX):
+            token_key = str(row.get("token_key") or "")
+            if not token_key.startswith(MODEL_OBO_CACHE_PREFIX):
                 continue
             try:
-                if token_store.delete_user_token(user_id, server_name):
+                if token_store.delete_user_token(user_id, token_key):
                     obo_cache_purged += 1
             except Exception:
                 log.warning(
                     "admin.oidc_identity.model_obo_cache_purge_failed user=%s server=%s",
                     user_id,
-                    server_name,
+                    token_key,
                     exc_info=True,
                 )
-    # The console-hosted coordinator has its own manager/memo and is not in the
-    # node collector, so invalidate it directly as well as fanning out below.
-    mcp_client = getattr(request.app.state, "mcp_client", None)
-    if mcp_client is not None and hasattr(mcp_client, "invalidate_model_mint_memo_sync"):
-        mcp_client.invalidate_model_mint_memo_sync(
-            user_id=user_id,
-            server_prefix=MODEL_OBO_CACHE_PREFIX,
-        )
+    # The console runtime is not in the node collector, so invalidate its
+    # memo directly as well as fanning out below.
+    model_client = get_model_token_client(request.app.state)
+    model_client.invalidate_model_mint_memo_sync(
+        user_id=user_id,
+        server_prefix=MODEL_OBO_CACHE_PREFIX,
+    )
     memo_nodes_invalidated, memo_nodes_failed = await _invalidate_model_auth_memos_cluster(
         request, user_id
     )
@@ -6560,38 +6743,20 @@ def _normalize_task_dict(task: dict[str, Any]) -> dict[str, Any]:
     return task
 
 
-def _next_cron_runs(cron_expr: str, count: int) -> list[str] | None:
-    """Next *count* firings of *cron_expr* as naive-UTC ISO strings.
+def _validate_schedule_fields(
+    schedule_type: str, cron_expr: str, at_time: str, timezone: str = "UTC"
+) -> str | None:
+    """Validate schedule type/expression/zone. Returns error string or None.
 
-    Returns None for expressions that pass croniter.is_valid but can never
-    match a real calendar date (``0 0 30 2 *`` — get_next raises
-    CroniterBadDateError after exhausting its search window).
+    The zone arrives normalized (``_schedule_timezone`` reads a blank one as
+    UTC) and is checked for both types: an ``at`` schedule ignores it, but
+    the row's invariant is one valid IANA name, so a later switch to ``cron``
+    that keeps the stored zone cannot inherit a bad one.
     """
-    from datetime import UTC, datetime
-
-    from croniter import CroniterBadDateError, croniter
-
-    cron = croniter(cron_expr, datetime.now(UTC))
-    try:
-        return [cron.get_next(datetime).strftime("%Y-%m-%dT%H:%M:%S") for _ in range(count)]
-    except CroniterBadDateError:
-        return None
-
-
-def _compute_next_run(schedule_type: str, cron_expr: str, at_time: str) -> str:
-    """Compute the next run time for a schedule. Empty string if invalid."""
-    if schedule_type == "at":
-        return at_time
-    if schedule_type == "cron" and cron_expr:
-        runs = _next_cron_runs(cron_expr, 1)
-        return runs[0] if runs else ""
-    return ""
-
-
-def _validate_schedule_fields(schedule_type: str, cron_expr: str, at_time: str) -> str | None:
-    """Validate schedule type/expression. Returns error string or None."""
     if schedule_type not in ("cron", "at"):
         return "schedule_type must be 'cron' or 'at'"
+    if resolve_zone(timezone) is None:
+        return f"Unknown time zone: {timezone}"
     if schedule_type == "cron":
         if not cron_expr:
             return "cron_expr is required when schedule_type is 'cron'"
@@ -6602,8 +6767,6 @@ def _validate_schedule_fields(schedule_type: str, cron_expr: str, at_time: str) 
     if schedule_type == "at":
         if not at_time:
             return "at_time is required when schedule_type is 'at'"
-        from datetime import UTC, datetime
-
         try:
             dt = datetime.fromisoformat(at_time)
             if dt.tzinfo is None:
@@ -6654,6 +6817,53 @@ def _validate_schedule_project(
     return ensure_project_attachable(user_id, project_id, storage=storage)
 
 
+# The fields that decide when a schedule fires: a change to any recomputes
+# next_run, and a value resent unchanged is not a change.
+_TIMING_FIELDS = ("schedule_type", "cron_expr", "at_time", "timezone")
+
+
+def _same_timing_value(field: str, value: str, existing: dict[str, Any]) -> bool:
+    """Whether *value* resends the stored timing *field* unchanged.
+
+    ``at_time`` is compared as an instant: the shelf re-emits it in its own
+    spelling (UTC offset, minute precision), so a one-shot stored with a
+    ``Z`` suffix, another offset or seconds would otherwise read as a
+    change on every edit and be rewritten in passing.
+    """
+    stored = str(existing.get(field) or "")
+    if value == stored:
+        return True
+    if field != "at_time":
+        return False
+    try:
+        return datetime.fromisoformat(value) == datetime.fromisoformat(stored)
+    except ValueError:
+        return False
+
+
+def _null_field(body: dict[str, Any]) -> str | None:
+    """The first field sent as null, or None when there is none.
+
+    The update schema advertises every field as nullable and the SDK
+    forwards a caller's None, but a null has no meaning here.  Read as a
+    value it became bool(None) (a schedule disabled), the string "None" (a
+    schedule named None) or a zone reset to UTC; read as "not sent" it made
+    a caller's intent to clear a privilege-bearing field such as
+    auto_approve a silent no-op.  Refusing it keeps both directions loud,
+    under one rule for every field on every schedule endpoint.
+    """
+    for key, value in body.items():
+        if value is None:
+            return str(key)
+    return None
+
+
+def _schedule_timezone(raw: Any) -> str:
+    """The zone a schedule request names; absent or blank is UTC — the
+    meaning every schedule had before the zone was stored."""
+    return str(raw if raw is not None else "").strip()[:64] or "UTC"
+
+
 async def admin_preview_schedule(request: Request) -> JSONResponse:
     """POST /v1/api/admin/schedules/preview — validate timing, return next runs.
 
@@ -6672,19 +6882,23 @@ async def admin_preview_schedule(request: Request) -> JSONResponse:
     body = await read_json_or_400(request)
     if isinstance(body, JSONResponse):
         return body
+    null_field = _null_field(body)
+    if null_field:
+        return JSONResponse({"valid": False, "error": f"{null_field} must not be null", "next": []})
 
     schedule_type = str(body.get("schedule_type", "")).strip()
     cron_expr = str(body.get("cron_expr", "")).strip()[:256]
     at_time = str(body.get("at_time", "")).strip()[:64]
+    timezone = _schedule_timezone(body.get("timezone"))
 
-    verr = _validate_schedule_fields(schedule_type, cron_expr, at_time)
+    verr = _validate_schedule_fields(schedule_type, cron_expr, at_time, timezone)
     if verr:
         return JSONResponse({"valid": False, "error": verr, "next": []})
 
     if schedule_type == "at":
         return JSONResponse({"valid": True, "error": "", "next": [at_time]})
 
-    runs = _next_cron_runs(cron_expr, 3)
+    runs = next_cron_runs(cron_expr, 3, timezone)
     if runs is None:
         # croniter.is_valid passes these, but the date never exists
         # (e.g. ``0 0 30 2 *``) — a preview outcome, not a server error.
@@ -6734,15 +6948,19 @@ async def admin_create_schedule(request: Request) -> JSONResponse:
     body = await read_json_or_400(request)
     if isinstance(body, JSONResponse):
         return body
+    null_field = _null_field(body)
+    if null_field:
+        return JSONResponse({"error": f"{null_field} must not be null"}, status_code=400)
 
-    name = str(body.get("name", "")).strip()[:256]
+    name = str(body.get("name", "")).strip()[:SCHEDULE_NAME_MAX_CHARS]
     description = str(body.get("description", "")).strip()[:1024]
     schedule_type = str(body.get("schedule_type", "")).strip()
     cron_expr = str(body.get("cron_expr", "")).strip()[:256]
     at_time = str(body.get("at_time", "")).strip()[:64]
+    timezone = _schedule_timezone(body.get("timezone"))
     target_mode = str(body.get("target_mode", "auto")).strip()[:256]
     model = str(body.get("model", "")).strip()[:128]
-    initial_message = str(body.get("initial_message", "")).strip()[:4096]
+    initial_message = str(body.get("initial_message", "")).strip()[:SCHEDULE_MESSAGE_MAX_CHARS]
     auto_approve = bool(body.get("auto_approve", False))
     raw_tools = body.get("auto_approve_tools", [])
     auto_approve_tools = raw_tools if isinstance(raw_tools, list) else []
@@ -6785,7 +7003,7 @@ async def admin_create_schedule(request: Request) -> JSONResponse:
         status_code, message = project_denied
         return JSONResponse({"error": message}, status_code=status_code)
 
-    validation_err = _validate_schedule_fields(schedule_type, cron_expr, at_time)
+    validation_err = _validate_schedule_fields(schedule_type, cron_expr, at_time, timezone)
     if validation_err:
         return JSONResponse({"error": validation_err}, status_code=400)
 
@@ -6800,7 +7018,14 @@ async def admin_create_schedule(request: Request) -> JSONResponse:
             {"error": f"Maximum of {max_schedules} schedules reached"}, status_code=409
         )
 
-    next_run = _compute_next_run(schedule_type, cron_expr, at_time)
+    next_run = compute_next_run(schedule_type, cron_expr, at_time, timezone)
+    if schedule_type == "cron" and not next_run:
+        # croniter.is_valid passes an expression no calendar date matches;
+        # a schedule that can never fire is refused rather than stored.
+        return JSONResponse(
+            {"error": "Schedule has no next run: " + no_next_run_reason(cron_expr, timezone)},
+            status_code=400,
+        )
     task_id = uuid.uuid4().hex
 
     storage.create_scheduled_task(
@@ -6817,6 +7042,7 @@ async def admin_create_schedule(request: Request) -> JSONResponse:
         auto_approve_tools=auto_approve_tools,
         created_by=created_by,
         next_run=next_run if enabled else "",
+        timezone=timezone,
         skill=skill_name,
         notify_targets=notify_targets,
         persona=persona,
@@ -6872,10 +7098,13 @@ async def admin_update_schedule(request: Request) -> JSONResponse:
     body = await read_json_or_400(request)
     if isinstance(body, JSONResponse):
         return body
+    null_field = _null_field(body)
+    if null_field:
+        return JSONResponse({"error": f"{null_field} must not be null"}, status_code=400)
 
     updates: dict[str, Any] = {}
     if "name" in body:
-        updates["name"] = str(body["name"]).strip()[:256]
+        updates["name"] = str(body["name"]).strip()[:SCHEDULE_NAME_MAX_CHARS]
     if "description" in body:
         updates["description"] = str(body["description"]).strip()[:1024]
     if "schedule_type" in body:
@@ -6884,12 +7113,24 @@ async def admin_update_schedule(request: Request) -> JSONResponse:
         updates["cron_expr"] = str(body["cron_expr"]).strip()[:256]
     if "at_time" in body:
         updates["at_time"] = str(body["at_time"]).strip()[:64]
+    if "timezone" in body:
+        # On create a blank zone is UTC, since there is no prior meaning to
+        # lose; on update it would silently re-zone the schedule, so a change
+        # has to name a zone.
+        if not str(body["timezone"]).strip():
+            return JSONResponse(
+                {"error": "timezone must not be blank; name a zone to change it"},
+                status_code=400,
+            )
+        updates["timezone"] = _schedule_timezone(body["timezone"])
     if "target_mode" in body:
         updates["target_mode"] = str(body["target_mode"]).strip()[:256]
     if "model" in body:
         updates["model"] = str(body["model"]).strip()[:128]
     if "initial_message" in body:
-        updates["initial_message"] = str(body["initial_message"]).strip()[:4096]
+        updates["initial_message"] = str(body["initial_message"]).strip()[
+            :SCHEDULE_MESSAGE_MAX_CHARS
+        ]
     if "auto_approve" in body:
         updates["auto_approve"] = bool(body["auto_approve"])
     if "auto_approve_tools" in body:
@@ -6956,28 +7197,44 @@ async def admin_update_schedule(request: Request) -> JSONResponse:
             return JSONResponse({"error": nt_err}, status_code=400)
         updates["notify_targets"] = nt_str
 
-    # Validate schedule fields if changed
+    # Only a value that differs from the stored one is a change: the edit
+    # shelf resends every timing field on any edit, and a schedule whose
+    # zone this host can no longer resolve must stay editable for its other
+    # fields rather than fail re-validation of timing it did not touch.
+    for field in _TIMING_FIELDS:
+        if field in updates and _same_timing_value(field, updates[field], existing):
+            del updates[field]
+    # The shelf resends the enabled flag on every edit as well: only a
+    # transition is a toggle, so a name edit neither re-validates timing an
+    # enabled schedule already has nor advances a pending next_run.
+    was_enabled = bool(existing.get("enabled", 1))
+    if "enabled" in updates and updates["enabled"] == was_enabled:
+        del updates["enabled"]
+
     stype = updates.get("schedule_type", existing["schedule_type"])
     cexpr = updates.get("cron_expr", existing["cron_expr"])
     atime = updates.get("at_time", existing["at_time"])
-    schedule_fields_changed = (
-        "schedule_type" in updates or "cron_expr" in updates or "at_time" in updates
-    )
-    if schedule_fields_changed:
-        validation_err = _validate_schedule_fields(stype, cexpr, atime)
+    tzone = updates.get("timezone", existing.get("timezone") or "UTC")
+    timing_changed = any(field in updates for field in _TIMING_FIELDS)
+    enabled = updates.get("enabled", was_enabled)
+    # Validate the timing when it changes, and again on re-enable: a
+    # one-shot's time may have passed, and a zone may no longer resolve on
+    # this host — refused here rather than re-enabled with no next run.
+    if timing_changed or ("enabled" in updates and enabled):
+        validation_err = _validate_schedule_fields(stype, cexpr, atime, tzone)
         if validation_err:
             return JSONResponse({"error": validation_err}, status_code=400)
 
-    # Recompute next_run if schedule changed or enabled toggled
-    if schedule_fields_changed or "enabled" in updates:
-        enabled = updates.get("enabled", bool(existing.get("enabled", 1)))
+    # Recompute next_run if the timing changed or enabled toggled
+    if timing_changed or "enabled" in updates:
         if enabled:
-            # Re-validate at_time when re-enabling a one-shot task
-            if stype == "at" and not schedule_fields_changed:
-                validation_err = _validate_schedule_fields(stype, cexpr, atime)
-                if validation_err:
-                    return JSONResponse({"error": validation_err}, status_code=400)
-            updates["next_run"] = _compute_next_run(stype, cexpr, atime)
+            next_run = compute_next_run(stype, cexpr, atime, tzone)
+            if stype == "cron" and not next_run:
+                return JSONResponse(
+                    {"error": "Schedule has no next run: " + no_next_run_reason(cexpr, tzone)},
+                    status_code=400,
+                )
+            updates["next_run"] = next_run
         else:
             updates["next_run"] = ""
 
@@ -9825,7 +10082,7 @@ async def admin_list_settings(request: Request) -> JSONResponse:
         row = stored.get(key)
         if row:
             try:
-                val = deserialize_value(key, row["value"])
+                val = deserialize_value(key, row["value"], clamp_range=True)
             except (ValueError, KeyError):
                 val = row["value"]
             info = {
@@ -10371,7 +10628,7 @@ def _purge_model_mint_cache(storage: Any, definition_id: str, alias: str) -> Non
     regardless — this purge is at-rest hygiene, the gate is the serving
     guarantee.
     """
-    from turnstone.core.mcp_oauth import model_app_cache_server, model_obo_cache_server
+    from turnstone.core.model_oauth import model_app_cache_server, model_obo_cache_server
 
     if not alias:
         return
@@ -10380,7 +10637,7 @@ def _purge_model_mint_cache(storage: Any, definition_id: str, alias: str) -> Non
     # storage failure, each miss logged on its own.
     for server_key in (model_obo_cache_server(alias), model_app_cache_server(alias)):
         try:
-            storage.delete_mcp_oauth_rows_by_server_name(server_key)
+            storage.delete_oauth_tokens_by_key(server_key)
         except Exception:
             log.warning(
                 "admin.models.purge_mint_cache_failed definition_id=%s server=%s",
@@ -10432,13 +10689,58 @@ def _enforce_oauth_user_https(auth_type: str, url: str | None) -> JSONResponse |
     return None
 
 
+def _canonical_oauth_user_url(
+    auth_type: str | None, url: str, *, strict: bool = True
+) -> tuple[str, JSONResponse | None]:
+    """Canonicalize the MCP server URL for a user-scoped row at the write boundary.
+
+    Returns ``(url, None)`` unchanged for other auth types and for an empty
+    URL (presence is checked elsewhere). For ``oauth_user`` and
+    ``oauth_obo`` the stored value becomes the canonical RFC 8707 resource
+    identifier that discovery and every token request use, so the row
+    shows the value that goes on the wire, and a fragment or embedded
+    credentials are a 400 here with a plain message instead of an opaque
+    ``mcp_oauth_error`` redirect at the first consent.
+
+    *strict* is on whenever the request supplies the URL, so the operator
+    is told to fix what they typed. It is off when this write only inherits
+    an existing row's URL: an edit to some other field must not be refused
+    because the row predates this validation, so the stored value is healed
+    in place instead.
+    """
+    if not is_user_scoped_auth(auth_type) or not url:
+        return url, None
+    from turnstone.core.mcp_oauth import canonical_resource
+
+    try:
+        return canonical_resource(url, strict=strict), None
+    except ValueError as exc:
+        return url, JSONResponse({"error": f"url: {exc}"}, status_code=400)
+
+
+def _same_oauth_resource(existing_url: str, new_url: str) -> bool:
+    """True when two server URLs name the same RFC 8707 resource.
+
+    A stored value that predates canonicalization compares by canonical
+    form, so a spelling-only rewrite (host case, default port, root slash)
+    is not a URL change. A stored value that cannot be canonicalized
+    compares byte-for-byte, as it did before.
+    """
+    from turnstone.core.mcp_oauth import canonical_resource
+
+    try:
+        return canonical_resource(existing_url) == canonical_resource(new_url)
+    except ValueError:
+        return existing_url == new_url
+
+
 def _obo_profile(request: Request) -> str:
     """Deployment-level ``[oidc] obo_grant_profile`` (``""`` when OIDC absent).
 
     One reader for the profile so the create handler, the update handler, and
     the write-time enforcement never diverge on how they resolve it.
     """
-    oidc_config = getattr(request.app.state, "oidc_config", None)
+    oidc_config = oauth_context(request.app.state).oidc_config
     return str(getattr(oidc_config, "obo_grant_profile", "") or "")
 
 
@@ -10523,9 +10825,9 @@ def _enforce_oauth_obo_requirements(
         return None
     profile = _obo_profile(request)
     if check_oidc_deployment:
-        if getattr(request.app.state, "mcp_token_store", None) is None:
+        if oauth_context(request.app.state).token_store is None:
             return JSONResponse({"error": _OAUTH_TOKEN_STORE_503_MSG}, status_code=503)
-        oidc_config = getattr(request.app.state, "oidc_config", None)
+        oidc_config = oauth_context(request.app.state).oidc_config
         # Accept a config that is enabled OR merely transiently un-discovered
         # (``discovery_retryable`` — the IdP was unreachable at this process's
         # boot). OIDC is still CONFIGURED there (issuer set); reject only a
@@ -10562,7 +10864,7 @@ def _enforce_oauth_obo_requirements(
                 },
                 status_code=400,
             )
-        from turnstone.core.mcp_oauth import OBO_GRANT_PROFILES
+        from turnstone.core.oauth.grants import OBO_GRANT_PROFILES
 
         if profile not in OBO_GRANT_PROFILES:
             return JSONResponse(
@@ -10671,7 +10973,7 @@ def _require_token_store_for_oauth_secret(
             {"error": "oauth_client_secret must be a string or null"},
             status_code=400,
         )
-    if getattr(request.app.state, "mcp_token_store", None) is None:
+    if oauth_context(request.app.state).token_store is None:
         return JSONResponse({"error": _OAUTH_TOKEN_STORE_503_MSG}, status_code=503)
     return None
 
@@ -10715,7 +11017,7 @@ def _apply_oauth_client_secret(
             {"error": "oauth_client_secret must be 1024 characters or fewer"},
             status_code=400,
         )
-    token_store = getattr(request.app.state, "mcp_token_store", None)
+    token_store = cast("MCPTokenStore | None", oauth_context(request.app.state).token_store)
     if token_store is None:
         return None, JSONResponse({"error": _OAUTH_TOKEN_STORE_503_MSG}, status_code=503)
     secret_text = (secret_input or "").strip()
@@ -10870,7 +11172,7 @@ async def admin_list_mcp_servers(request: Request) -> JSONResponse:
     # entirely when no row is oauth_user so static-only installs
     # exercise zero new storage queries.
 
-    # Both pool-backed types populate mcp_user_tokens (oauth_user: consents;
+    # Both pool-backed types populate oauth_tokens (oauth_user: consents;
     # oauth_obo: minted cache), so run the count for either — it drives the
     # per-row pill: oauth_user's consented-users count and oauth_obo's
     # flush-cache action (gated on count>0 in the UI).
@@ -11011,8 +11313,14 @@ async def admin_create_mcp_server(request: Request) -> JSONResponse:
     clean_audience = _clean_oauth_text(body.get("oauth_audience"), max_length=2048)
     clean_scopes = _clean_oauth_text(body.get("oauth_scopes"))
 
+    # A user-scoped row stores its URL in canonical RFC 8707 form (the value
+    # discovery and every token request use); other rows keep the typed value.
+    server_url, err_resp = _canonical_oauth_user_url(auth_type, str(body.get("url", "")).strip())
+    if err_resp is not None:
+        return err_resp
+
     # sec-1: oauth_user/oauth_obo must use https:// (loopback http allowed for dev).
-    err_resp = _enforce_oauth_user_https(auth_type, str(body.get("url", "")).strip())
+    err_resp = _enforce_oauth_user_https(auth_type, server_url)
     if err_resp is not None:
         return err_resp
 
@@ -11079,7 +11387,7 @@ async def admin_create_mcp_server(request: Request) -> JSONResponse:
         transport=transport,
         command=str(body.get("command", "")).strip(),
         args=json.dumps(args_list) if isinstance(args_list, list) else "[]",
-        url=str(body.get("url", "")).strip(),
+        url=server_url,
         headers=json.dumps(headers_dict) if isinstance(headers_dict, dict) else "{}",
         env=json.dumps(env_dict) if isinstance(env_dict, dict) else "{}",
         auto_approve=bool(body.get("auto_approve", False)),
@@ -11298,6 +11606,19 @@ async def admin_update_mcp_server(request: Request) -> JSONResponse:
             ):
                 updates[_user_col] = updates.get(_user_col)
     updates.update(_oauth_columns_to_clear(target_auth))
+    # A user-scoped row stores its URL in canonical RFC 8707 form, judged on
+    # the post-update auth type and applied to the merged URL, so a flip into
+    # oauth_user that omits ``url`` canonicalizes (or rejects) the stored value
+    # exactly as a create would.
+    if is_user_scoped_auth(target_auth):
+        merged_url = str(updates.get("url", existing.get("url")) or "")
+        canonical_url, err_resp = _canonical_oauth_user_url(
+            target_auth, merged_url, strict="url" in updates or is_flip
+        )
+        if err_resp is not None:
+            return err_resp
+        if "url" in updates or canonical_url != merged_url:
+            updates["url"] = canonical_url
     # Renaming a pool-backed row needs the same per-user-token purge as
     # delete: the tokens are keyed on the OLD ``server_name`` and a row
     # later created with that old name (with attacker-controlled URL)
@@ -11314,11 +11635,36 @@ async def admin_update_mcp_server(request: Request) -> JSONResponse:
     # mint/consent time, so sending them to a new URL is a token-binding
     # violation. A compromised admin who flips the URL to an attacker
     # endpoint would otherwise replay every user's bearer there silently.
+    # Compared by resource, not by spelling: the first re-save of a row stored
+    # before canonicalization rewrites `https://Host/` to `https://host` and
+    # must not read as a target change that purges every user's tokens.
     url_changing = (
         is_user_scoped_auth(old_auth)
         and "url" in updates
-        and existing.get("url", "") != updates["url"]
+        and not _same_oauth_resource(str(existing.get("url") or ""), updates["url"])
     )
+    # The cached AS issuer was discovered from the URL and the AS override
+    # the row had at the time; a change to either makes it describe a
+    # different row, and nothing else ever clears it.
+    as_url_changing = "oauth_authorization_server_url" in body and (
+        updates.get("oauth_authorization_server_url") or None
+    ) != (existing.get("oauth_authorization_server_url") or None)
+    if url_changing or as_url_changing:
+        updates["oauth_as_issuer_cached"] = None
+    # Pointing a row at a different authorization server is a token-binding
+    # change like a URL change: the stored refresh tokens were issued by the
+    # OLD authorization server, and the next refresh would present them to the
+    # new one. A dynamically registered client_id has the same problem — it
+    # was issued by the old server and means nothing at the new one — so it is
+    # cleared too, letting registration run again. A pre-registered client_id
+    # is the operator's own value and is left alone.
+    as_url_purge = as_url_changing and is_user_scoped_auth(old_auth)
+    if as_url_purge:
+        registration_mode = str(
+            updates.get("oauth_registration_mode", existing.get("oauth_registration_mode")) or ""
+        )
+        if registration_mode == "dynamic":
+            updates["oauth_client_id"] = None
     # Changing oauth_audience on a pool-backed row is a token-binding change too:
     # minted obo bearers (and oauth_user tokens) are audience-scoped, so cached
     # rows for the OLD audience must be purged or a privilege reduction silently
@@ -11397,7 +11743,14 @@ async def admin_update_mcp_server(request: Request) -> JSONResponse:
     # URL/audience/scope set (the OAuth tables key on the mutable
     # ``server_name`` and tokens are bound to the URL + audience + scopes
     # active at mint/consent time).
-    if name_changing or auth_type_purge or url_changing or audience_changing or scopes_changing:
+    if (
+        name_changing
+        or auth_type_purge
+        or url_changing
+        or as_url_purge
+        or audience_changing
+        or scopes_changing
+    ):
         purge_target = existing.get("name", "")
         if purge_target:
             try:
@@ -11414,7 +11767,7 @@ async def admin_update_mcp_server(request: Request) -> JSONResponse:
     # expect "disable OAuth" to revoke credentials; leaving stale ciphertext
     # that resurfaces if the row is flipped back is surprising and a footgun.
     if leaving_oauth_user:
-        token_store = getattr(request.app.state, "mcp_token_store", None)
+        token_store = cast("MCPTokenStore | None", oauth_context(request.app.state).token_store)
         if token_store is not None:
             token_store.set_oauth_client_secret(server_id, None)
             _audit_oauth_client_secret_set(
@@ -11535,14 +11888,9 @@ async def admin_delete_mcp_server(request: Request) -> JSONResponse:
     return JSONResponse({"status": "ok"}, background=_schedule_mcp_reload(request))
 
 
-# Guards concurrent construction of the console's own MCP client manager
-# (lifespan boot racing an admin-write fan-out, or two rapid fan-outs
-# while ``app.state.mcp_client`` is still None).  Two winners would each
-# start an mcp-loop daemon thread and a static connection set; the second
-# assignment clobbers the first ref and the loser leaks both forever.
-# The node's ``internal_mcp_reload`` lazy-construct carries exactly this
-# latent race (turnstone/server.py internal_mcp_reload) — the console
-# does not replicate it.  Same shape as ``_COORD_BOOTSTRAP_LOCK``.
+# Guards construction and reconciliation of the console's MCP client manager. Overlapping
+# admin-write fan-outs must share one manager; creating two would leave an unreferenced
+# manager's event-loop thread and connections running.
 _CONSOLE_MCP_ENSURE_LOCK = threading.Lock()
 
 
@@ -11557,12 +11905,9 @@ def _ensure_console_mcp_client(app: Any) -> dict[str, Any]:
     the reconcile arm runs whenever a manager exists, so running
     coordinators track admin edits exactly like node sessions do.
 
-    This is the ONE lazy-construct/reconcile path for every post-boot
-    trigger — the admin-write reload fan-out and the operator
-    ``POST /reload`` — mirroring the node's ``internal_mcp_reload``.
-    Unlike the node's arm, the body holds a lock: two concurrent
-    triggers on a managerless console must not double-construct (the
-    node's unlocked equivalent is issue #873).
+    This is the ONE lazy-construct/reconcile path for every post-boot trigger — the admin-write
+    reload fan-out and the operator ``POST /reload`` — mirroring the node's ``internal_mcp_reload``.
+    Both hosts serialize construction and reconciliation so concurrent triggers share one manager.
 
     Plain SYNC function: construction connects to static servers and
     ``reconcile_sync`` performs bounded sync waits, so every caller
@@ -11582,27 +11927,13 @@ def _ensure_console_mcp_client(app: Any) -> dict[str, Any]:
 
             cs = getattr(app.state, "config_store", None)
             cfg_path = cs.get("mcp.config_path") if cs is not None else None
-            registry = getattr(app.state, "coord_registry", None)
-            mgr = create_mcp_client(
-                cfg_path or None,
-                storage=storage,
-                required=bool(registry and registry.has_dynamic_auth()),
-            )
+            mgr = create_mcp_client(cfg_path or None, storage=storage)
             if mgr is None:
                 return {"skipped": "no MCP servers configured"}
             app.state.mcp_client = mgr
             mgr.set_storage(storage)
             mgr.set_app_state(app.state)
         result = mgr.reconcile_sync(storage)
-        coord_mgr = getattr(app.state, "coord_mgr", None)
-        if coord_mgr is not None:
-            try:
-                for ws in coord_mgr.list_all():
-                    session = getattr(ws, "session", None)
-                    if session is not None:
-                        session.set_model_mint_client(mgr)
-            except Exception:
-                log.debug("console.model_mint_client_session_refresh_failed", exc_info=True)
         return result
 
 
@@ -11945,7 +12276,7 @@ async def admin_mcp_bulk_revoke(request: Request) -> JSONResponse:
 
     Authoritative local delete via
     :meth:`StorageBackend.delete_mcp_oauth_rows_by_server_name` —
-    purges both ``mcp_user_tokens`` and ``mcp_oauth_pending`` rows for
+    purges both ``oauth_tokens`` and ``mcp_oauth_pending`` rows for
     the named server.  Upstream RFC 7009 revoke is intentionally NOT
     attempted in bulk (would require per-row decrypt + N upstream HTTP
     calls); operators who need upstream cleanup should use the per-
@@ -11980,7 +12311,7 @@ async def admin_mcp_bulk_revoke(request: Request) -> JSONResponse:
     existing = storage.get_mcp_server_by_name(name)
     if existing is None:
         return JSONResponse({"error": "No such server"}, status_code=404)
-    # Both pool-backed types populate mcp_user_tokens, but the semantics differ
+    # Both pool-backed types populate oauth_tokens, but the semantics differ
     # and must be honest (issue #551): for oauth_user, deleting the rows is a
     # durable REVOCATION — users lose access until they re-consent. For
     # oauth_obo, the per-server rows are a mint CACHE; the shared per-user
@@ -12173,7 +12504,7 @@ def _oidc_configured_for_model_auth(request: Request) -> bool:
     during a transient IdP outage is ``discovery_retryable`` and heals on the
     next token validation, so it must not be refused config work meanwhile.
     """
-    oidc_config = getattr(request.app.state, "oidc_config", None)
+    oidc_config = oauth_context(request.app.state).oidc_config
     return bool(
         getattr(oidc_config, "enabled", False) or getattr(oidc_config, "discovery_retryable", False)
     )
@@ -12539,17 +12870,15 @@ def _validate_dynamic_model_auth(
     # --- Deployment posture: pair chosen by this request, or re-arming -----
     if not posture_event:
         return None
-    # Function-local import, same as the MCP validator above: oidc and
-    # mcp_oauth reference each other lazily, so this stays off the module
-    # import graph.
-    from turnstone.core.mcp_oauth import OBO_GRANT_PROFILES
+    # Validate against the same shared grant registry as the MCP validator.
+    from turnstone.core.oauth.grants import OBO_GRANT_PROFILES
 
     # Check ORDER mirrors the MCP sibling: token store first, then
     # OIDC-configured, then profile semantics — so a no-SSO host is told
     # "single sign-on is not set up" rather than being steered at a profile
     # knob whose emptiness is a symptom (pinned by
     # test_no_sso_posture_refusal_names_sso_not_profile).
-    if getattr(request.app.state, "mcp_token_store", None) is None:
+    if oauth_context(request.app.state).token_store is None:
         # 503, not 400: a missing encryption key is a deployment fault the
         # operator remedies and retries — the MCP sibling's classification
         # for the identical state (_OAUTH_TOKEN_STORE_503_MSG).
@@ -12659,6 +12988,65 @@ def _validate_api_surface(caps: Any) -> str | None:
     return None
 
 
+def _validate_anthropic_workspace_id(caps: Any, provider: str) -> str | None:
+    """Return an error message if ``caps["server_compat"]["anthropic_workspace_id"]`` is invalid.
+
+    The value becomes an HTTP header on every request the alias makes, so the
+    write path refuses anything a header must not carry (control characters,
+    whitespace, non-ASCII) instead of trusting the transport to reject it, and
+    bounds the length with the registry (:data:`ANTHROPIC_WORKSPACE_ID_MAX_LEN`)
+    so the two layers cannot drift into "console stores it, registry refuses to
+    load it".  Refused outright on providers that do not speak the Anthropic
+    protocol: the console hides the field there, so a stored value could only
+    come from a direct API call and would be silently inert.
+    """
+    from turnstone.core.model_registry import (
+        ANTHROPIC_PROTOCOL_PROVIDERS,
+        ANTHROPIC_WORKSPACE_ID_MAX_LEN,
+        anthropic_workspace_id_error,
+    )
+
+    if not isinstance(caps, dict):
+        return None
+    sc = caps.get("server_compat")
+    if not isinstance(sc, dict):
+        return None
+    raw = sc.get("anthropic_workspace_id")
+    if raw is None or raw == "":
+        return None
+    # Messages lead with the label the operator saw in the editor and keep
+    # the JSON path for direct API callers.
+    if not isinstance(raw, str):
+        return "Workspace ID (server_compat.anthropic_workspace_id) must be a string"
+    reason = anthropic_workspace_id_error(raw)
+    if reason:
+        return (
+            f"Workspace ID (server_compat.anthropic_workspace_id) {reason}; use one "
+            f"unbroken token of at most {ANTHROPIC_WORKSPACE_ID_MAX_LEN} visible ASCII characters"
+        )
+    if provider not in ANTHROPIC_PROTOCOL_PROVIDERS:
+        return (
+            "Workspace ID (server_compat.anthropic_workspace_id) applies only to the "
+            f"anthropic and anthropic-compatible providers, not {provider!r}"
+        )
+    return None
+
+
+def _stored_workspace_id(row: dict[str, Any], provider: str) -> str:
+    """A definition row's Anthropic workspace scope, when *provider* sends it."""
+    from turnstone.core.model_registry import ANTHROPIC_PROTOCOL_PROVIDERS
+
+    if provider not in ANTHROPIC_PROTOCOL_PROVIDERS:
+        return ""
+    try:
+        caps = json.loads(row.get("capabilities") or "{}")
+    except (json.JSONDecodeError, TypeError):
+        return ""
+    sc = caps.get("server_compat") if isinstance(caps, dict) else None
+    raw = sc.get("anthropic_workspace_id") if isinstance(sc, dict) else None
+    return raw if isinstance(raw, str) else ""
+
+
 # Keep in sync with turnstone.core.providers._google.GOOGLE_DEFAULT_BASE_URL
 _PROVIDER_DEFAULT_URLS: dict[str, str] = {
     "openai": "https://api.openai.com/v1",
@@ -12761,7 +13149,12 @@ def _refresh_coord_registry_locked(app_state: Any, storage: Any) -> None:
         # Without it, the loader degrades to a config.toml-only registry
         # and ``existing.reload()`` would silently drop every DB-sourced
         # alias.
-        new_registry = load_model_registry(storage=storage, strict=True)
+        new_registry = load_model_registry(
+            storage=storage,
+            strict=True,
+            detect_context_windows=True,
+            prior=existing.models,
+        )
     except ValueError as exc:
         # ModelRegistry.__init__ raises ValueError for several distinct
         # config issues — empty models, default/fallback/agent/task
@@ -12797,6 +13190,13 @@ def _refresh_coord_registry_locked(app_state: Any, storage: Any) -> None:
         # as the refusal arm, in the recovery direction (pinned:
         # test_refresh_clears_key_refusal_after_recovery).
         app_state.coord_registry_error = ""
+        model_client = get_model_token_client(app_state)
+        coord_mgr = getattr(app_state, "coord_mgr", None)
+        if coord_mgr is not None:
+            for ws in coord_mgr.list_all():
+                session = getattr(ws, "session", None)
+                if session is not None:
+                    session.set_model_mint_client(model_client)
     finally:
         # Defensive — load_model_registry doesn't eagerly create clients
         # (ModelRegistry.__init__ leaves _clients/_providers empty; they
@@ -12857,7 +13257,7 @@ def _maybe_bootstrap_coord_subsystem(app: Any, storage: Any) -> None:
         if getattr(app.state, "coord_mgr", None) is not None:
             return
         try:
-            coord_registry = load_model_registry(storage=storage)
+            coord_registry = load_model_registry(storage=storage, detect_context_windows=True)
         except ValueError as exc:
             # Still no usable rows (e.g. all disabled).  Surface the
             # reason via the same channel the lifespan path uses so
@@ -13118,9 +13518,18 @@ async def admin_create_model_definition(request: Request) -> JSONResponse:
             {"error": f"Unknown provider: {provider!r}"},
             status_code=400,
         )
+    from turnstone.core.providers import LOCAL_PROVIDERS
+
     base_url = str(body.get("base_url", "")).strip()
+    if provider in LOCAL_PROVIDERS and not base_url:
+        # Fully knowable at save time; without it the SDK client would target
+        # the provider's public endpoint (create_client refuses, but only on
+        # the first turn, as a per-user construction error).
+        return JSONResponse(
+            {"error": f"base_url is required for provider {provider!r}"}, status_code=400
+        )
     api_key = str(body.get("api_key", "")).strip()
-    ctx_raw = body.get("context_window", 32768)
+    ctx_raw = body.get("context_window", 0)  # omitted = auto-detect
     # json admits NaN/Infinity literals, which pass the isinstance check but
     # crash int(); refuse non-finite floats as invalid values instead.
     if isinstance(ctx_raw, float) and not math.isfinite(ctx_raw):
@@ -13140,7 +13549,7 @@ async def admin_create_model_definition(request: Request) -> JSONResponse:
             {"error": "capabilities must be an object; omit for defaults"},
             status_code=400,
         )
-    err_msg = _validate_api_surface(caps)
+    err_msg = _validate_api_surface(caps) or _validate_anthropic_workspace_id(caps, provider)
     if err_msg:
         return JSONResponse({"error": err_msg}, status_code=400)
     capabilities = json.dumps(caps)
@@ -13361,6 +13770,25 @@ async def admin_update_model_definition(request: Request) -> JSONResponse:
         updates["provider"] = prov
     if "base_url" in body:
         updates["base_url"] = str(body["base_url"]).strip()
+    if "provider" in body or "base_url" in body:
+        # Only a request that chooses the endpoint is refused for it; an
+        # unrelated update (enabled, alias) to an older row still goes through.
+        from turnstone.core.providers import LOCAL_PROVIDERS
+
+        effective_provider = updates.get("provider", existing.get("provider", "openai"))
+        effective_base_url = updates.get("base_url", existing.get("base_url", ""))
+        stored_url = str(existing.get("base_url") or "")
+        # provider "openai" with a non-OpenAI host is a local server too — the
+        # loader reclassifies it at load time — so blanking that host would
+        # retarget the row to the commercial API.
+        was_local = bool(stored_url) and "api.openai.com" not in stored_url
+        if not effective_base_url and (
+            effective_provider in LOCAL_PROVIDERS or (effective_provider == "openai" and was_local)
+        ):
+            return JSONResponse(
+                {"error": f"base_url is required for provider {effective_provider!r}"},
+                status_code=400,
+            )
     if "api_key" in body:
         api_key = str(body["api_key"]).strip()
         # Sentinel "***" or empty string means "keep existing"
@@ -13391,10 +13819,27 @@ async def admin_update_model_definition(request: Request) -> JSONResponse:
                 {"error": "capabilities must be an object; omit to leave unchanged"},
                 status_code=400,
             )
-        err_msg = _validate_api_surface(caps)
+        err_msg = _validate_api_surface(caps) or _validate_anthropic_workspace_id(
+            caps, str(updates.get("provider", existing.get("provider", "openai")))
+        )
         if err_msg:
             return JSONResponse({"error": err_msg}, status_code=400)
         updates["capabilities"] = json.dumps(caps)
+    if "provider" in updates and "capabilities" not in updates:
+        # A provider switch that leaves the stored capabilities in place must
+        # still satisfy their provider-gated keys: a workspace scope on a row
+        # that no longer speaks the Anthropic protocol would be inert yet
+        # impossible to re-save, so the switch is refused until it is cleared.
+        try:
+            stored_caps = json.loads(existing.get("capabilities") or "{}")
+        except (json.JSONDecodeError, TypeError):
+            stored_caps = {}
+        err_msg = _validate_anthropic_workspace_id(stored_caps, str(updates["provider"]))
+        if err_msg:
+            return JSONResponse(
+                {"error": f"{err_msg}; clear it before switching the provider"},
+                status_code=400,
+            )
     if "enabled" in body:
         updates["enabled"] = bool(body["enabled"])
 
@@ -13705,9 +14150,31 @@ async def admin_detect_model(request: Request) -> JSONResponse:
     api_key = str(body.get("api_key", "")).strip()
     model = str(body.get("model", "")).strip()
     definition_id = str(body.get("definition_id", "")).strip()
+    # The probe lists /v1/models with the operator's key, so an
+    # organization-level Anthropic key needs its workspace here as well.
+    workspace_id = str(body.get("anthropic_workspace_id", "")).strip()
 
     if provider not in _MODEL_PROVIDERS:
         return JSONResponse({"error": f"Unknown provider: {provider!r}"}, status_code=400)
+    if workspace_id:
+        from turnstone.core.model_registry import (
+            ANTHROPIC_PROTOCOL_PROVIDERS,
+            anthropic_workspace_id_error,
+        )
+
+        reason = anthropic_workspace_id_error(workspace_id)
+        if reason:
+            return JSONResponse(
+                {"error": f"Workspace ID (anthropic_workspace_id) {reason}"}, status_code=400
+            )
+        if provider not in ANTHROPIC_PROTOCOL_PROVIDERS:
+            return JSONResponse(
+                {
+                    "error": "Workspace ID (anthropic_workspace_id) applies only to the "
+                    f"anthropic and anthropic-compatible providers, not {provider!r}"
+                },
+                status_code=400,
+            )
 
     # Resolve api_key from DB when the UI sends the masked sentinel
     if (not api_key or api_key == "***") and definition_id:
@@ -13716,6 +14183,13 @@ async def admin_detect_model(request: Request) -> JSONResponse:
             api_key = row.get("api_key", "")
             if not base_url:
                 base_url = row.get("base_url", "")
+            if "anthropic_workspace_id" not in body:
+                # The stored scope belongs with the stored key: a client that
+                # probes by definition_id alone must not lose it.  Keyed on
+                # ABSENCE — the console sends "" for a cleared field, and a
+                # cleared field must probe unscoped, exactly as the save that
+                # follows will run.
+                workspace_id = _stored_workspace_id(row, provider)
 
     # Reranker endpoints speak the Cohere/Jina ``POST <url>`` protocol, not
     # ``/v1/models`` — their base_url is the full rerank path, which the OpenAI
@@ -13792,10 +14266,30 @@ async def admin_detect_model(request: Request) -> JSONResponse:
     ):
         return JSONResponse({"error": "api_key is required"}, status_code=400)
 
+    from turnstone.core.providers import LOCAL_PROVIDERS
+
     loop = asyncio.get_running_loop()
     result = await loop.run_in_executor(
-        None, probe_model_endpoint, provider, base_url, api_key, model
+        None,
+        functools.partial(
+            probe_model_endpoint,
+            provider,
+            base_url,
+            api_key,
+            model,
+            # A local server serving a commercial model id must not be shown
+            # (and then saved with) that model's commercial window; the
+            # registry loader applies the same rule.
+            static_table=provider not in LOCAL_PROVIDERS,
+            workspace_id=workspace_id,
+        ),
     )
+    if result.get("reachable") and result.get("context_window") is None:
+        # Tell the form what the node would run with, so the operator sees
+        # the number before the first call instead of in the node log.
+        from turnstone.core.model_registry import FALLBACK_CONTEXT_WINDOW
+
+        result["fallback_context_window"] = FALLBACK_CONTEXT_WINDOW
     return JSONResponse(result)
 
 
@@ -14589,7 +15083,7 @@ async def admin_list_judge_settings(request: Request) -> JSONResponse:
         row = stored.get(key)
         if row:
             try:
-                val = deserialize_value(key, row["value"])
+                val = deserialize_value(key, row["value"], clamp_range=True)
             except (ValueError, KeyError):
                 val = row["value"]
             entry = {
@@ -16007,8 +16501,8 @@ def create_app(
     # (manager_lookup / tenant_check / labels) are required by the
     # dataclass but never consulted on the read-only saved path — the
     # console mounts no interactive verb handlers, only the merged saved
-    # list. ``permission_gate=None`` because the unified handler gates
-    # once with the operator's ``admin.coordinator`` check.
+    # list. Interactive discovery needs read scope and project visibility;
+    # coordinator admission retains its own named permission gate.
     interactive_saved_cfg = SessionEndpointConfig(
         permission_gate=None,
         manager_lookup=lambda request: (None, None),
@@ -16026,14 +16520,10 @@ def create_app(
         handlers=SharedSessionVerbHandlers(
             list_workstreams=make_list_handler(coord_endpoint_config),  # lifted: shared body
             # Unified saved list: coordinator + interactive in one
-            # response for the L-shell dashboard. Gated once by coord's
-            # existing operator check (``admin.coordinator``) — the
-            # operator already sees every kind, so the merge exposes
-            # nothing new. Each cfg keeps its own per-kind state filter
-            # / warm-pool exclusion.
+            # response for the L-shell dashboard. Each kind retains its
+            # permission, state filter, and warm-pool exclusion.
             list_saved=make_unified_saved_handler(
                 [coord_endpoint_config, interactive_saved_cfg],
-                permission_gate=coord_endpoint_config.permission_gate,
             ),
             create=make_create_handler(  # lifted: shared body
                 coord_endpoint_config,
@@ -16723,10 +17213,10 @@ def create_app(
     app.state.login_limiter = LoginRateLimiter()
 
     # OIDC configuration (opt-in via env vars)
-    from turnstone.core.oidc import load_oidc_config
+    from turnstone.core.oauth.oidc import load_oidc_config
 
     oidc_config = load_oidc_config()
-    app.state.oidc_config = oidc_config
+    oauth_context(app.state).oidc_config = oidc_config
     app.state.jwks_data = None  # populated after async discovery
 
     # Scheduler — start background thread if storage is available

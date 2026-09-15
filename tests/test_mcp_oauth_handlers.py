@@ -31,12 +31,14 @@ from turnstone.core.mcp_oauth import (
     handle_mcp_oauth_authorize,
     handle_mcp_oauth_callback,
 )
-from turnstone.core.oidc import OIDCConfig
-from turnstone.core.storage._sqlite import SQLiteBackend
+from turnstone.core.oauth.context import TokenCoordination, oauth_context
+from turnstone.core.oauth.oidc import OIDCConfig
 
 if TYPE_CHECKING:
     from starlette.requests import Request
     from starlette.responses import Response
+
+    from turnstone.core.storage._sqlite import SQLiteBackend
 
 
 # ---------------------------------------------------------------------------
@@ -85,15 +87,15 @@ def _build_app(
         middleware=[Middleware(_InjectAuthMiddleware)],
     )
     app.state.auth_storage = storage
-    app.state.mcp_token_store = token_store
+    oauth_context(app.state).token_store = token_store
     app.state.mcp_oauth_http_client = http_client
-    app.state.mcp_oauth_refresh_locks = {}
+    app.state.mcp_oauth_coordination = TokenCoordination()
     app.state.mcp_oauth_dcr_locks = {}
-    app.state.mcp_oauth_metadata_cache = {}
+    app.state.mcp_oauth_metadata_cache = oauth_context(app.state).metadata_cache
     app.state.mcp_oauth_last_cleanup_monotonic = 0.0
     # Mirror the OIDC redirect_base contract — the MCP OAuth handlers
     # reuse it to pin the callback URL against Host-header injection.
-    app.state.oidc_config = OIDCConfig(
+    oauth_context(app.state).oidc_config = OIDCConfig(
         enabled=False,
         redirect_base=redirect_base,
     )
@@ -167,8 +169,8 @@ def _public_addr_patch():
 
 
 @pytest.fixture
-def storage(tmp_path: Any) -> SQLiteBackend:
-    backend = SQLiteBackend(str(tmp_path / "test.db"))
+def storage(tmp_path: Any, sqlite_backend_factory) -> SQLiteBackend:
+    backend = sqlite_backend_factory(str(tmp_path / "test.db"))
     backend.create_user("user-1", "user1", "User One", "hash")
     return backend
 
@@ -286,8 +288,18 @@ class TestAuthorize:
         assert pending["user_id"] == "user-1"
         assert pending["server_name"] == "srv-oauth"
 
-    def test_return_url_cross_origin_falls_back(
-        self, storage: SQLiteBackend, http_client_mock: MagicMock
+    @pytest.mark.parametrize(
+        "return_url",
+        [
+            "https://attacker.example.com/x",
+            "https://testserver:bad/x",
+            "https://testserver:65536/x",
+            "https://[broken/x",
+        ],
+        ids=["cross-origin", "non-numeric-port", "out-of-range-port", "malformed-bracket"],
+    )
+    def test_return_url_invalid_falls_back(
+        self, storage: SQLiteBackend, http_client_mock: MagicMock, return_url: str
     ) -> None:
         _seed_oauth_user_server(storage)
         token_store = _make_token_store(storage)
@@ -298,13 +310,14 @@ class TestAuthorize:
 
         with _public_addr_patch():
             resp = client.get(
-                "/v1/api/mcp/oauth/start"
-                "?server=srv-oauth&return_url=https://attacker.example.com/x",
+                "/v1/api/mcp/oauth/start",
+                params={"server": "srv-oauth", "return_url": return_url},
                 follow_redirects=False,
             )
 
         assert resp.status_code == 302
         location = resp.headers["location"]
+        assert location.startswith("https://as.example.com/authorize?")
         params = urllib.parse.parse_qs(urllib.parse.urlparse(location).query)
         # Pull pending and verify the return_url was sanitised to "/".
         pending = storage.pop_mcp_oauth_pending_state(params["state"][0])
@@ -471,6 +484,9 @@ class TestCallback:
 
         assert resp.status_code == 302
         assert resp.headers["location"] == "/admin/mcp-servers"
+        assert http_client_mock.post.call_args.kwargs["data"]["resource"] == (
+            "https://mcp.example.com/sse"
+        )
         # Token row was persisted.
         plain = token_store.get_user_token("user-1", "srv-oauth")
         assert plain is not None
@@ -701,7 +717,7 @@ class TestCallback:
 
 
 # ---------------------------------------------------------------------------
-# 503 paths when mcp_token_store is None
+# 503 paths when OAuthContext.token_store is None
 # ---------------------------------------------------------------------------
 
 
@@ -729,18 +745,22 @@ class TestNoTokenStore:
 
 
 class TestDCR:
+    @pytest.mark.parametrize("scopes", [None, "", "openid profile"])
     def test_registration_endpoint_hit_when_dcr_and_no_client_id(
-        self, storage: SQLiteBackend, http_client_mock: MagicMock
+        self, storage: SQLiteBackend, http_client_mock: MagicMock, scopes: str | None
     ) -> None:
-        _seed_oauth_user_server(
+        server_id = _seed_oauth_user_server(
             storage,
             client_id=None,
             registration_mode="dcr",
         )
+        storage.update_mcp_server(server_id, oauth_scopes=scopes)
         token_store = _make_token_store(storage)
 
         async def _post(url, *args, **kwargs):
             if url.endswith("/register"):
+                if "resource" in kwargs["json"]:
+                    return _mk_response(400, {"error": "invalid_client_metadata"})
                 return _mk_response(
                     201, {"client_id": "dcr-client-xyz", "client_secret": "dcr-secret"}
                 )
@@ -756,6 +776,20 @@ class TestDCR:
             resp = client.get("/v1/api/mcp/oauth/start?server=srv-oauth", follow_redirects=False)
 
         assert resp.status_code == 302
+        http_client_mock.post.assert_awaited_once()
+        body = http_client_mock.post.call_args.kwargs["json"]
+        expected: dict[str, Any] = {
+            "redirect_uris": ["https://testserver/v1/api/mcp/oauth/callback"],
+            "token_endpoint_auth_method": "none",
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+        }
+        if scopes:
+            expected["scope"] = scopes
+        assert body == expected
+        params = urllib.parse.parse_qs(urllib.parse.urlsplit(resp.headers["location"]).query)
+        assert params["client_id"] == ["dcr-client-xyz"]
+        assert params["resource"] == ["https://mcp.example.com/sse"]
         # client_id was persisted on the row.
         row = storage.get_mcp_server_by_name("srv-oauth")
         assert row is not None

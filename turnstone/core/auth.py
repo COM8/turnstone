@@ -28,16 +28,18 @@ import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+from turnstone.core.oauth.context import oauth_context
+
 if TYPE_CHECKING:
     from starlette.requests import Request
     from starlette.responses import JSONResponse, Response
     from starlette.types import ASGIApp, Receive, Scope, Send
 
-    from turnstone.core.oidc import OIDCConfig
+    from turnstone.core.oauth.oidc import OIDCConfig
 
 from turnstone.core.log import get_logger
 from turnstone.core.mcp_client import try_prime_user_pools
-from turnstone.core.oidc import (
+from turnstone.core.oauth.oidc import (
     OIDC_STATE_TTL_SECONDS,
     OIDCError,
     OIDCKeyNotFoundError,
@@ -46,9 +48,9 @@ from turnstone.core.oidc import (
     fetch_jwks,
     generate_pkce_verifier,
     maybe_rediscover_oidc,
-    provision_oidc_user,
     validate_id_token,
 )
+from turnstone.core.oidc import provision_oidc_user
 from turnstone.core.project_access import (
     decide_project_access,
     decide_project_management_access,
@@ -151,6 +153,25 @@ def _load_user_permissions(storage: Any, user_id: str) -> set[str]:
     except Exception:
         log.warning("Failed to load permissions for user %s", user_id)
         return set()
+
+
+def _session_permissions(storage: Any, user_id: str) -> set[str] | JSONResponse:
+    """Resolve current role authority before issuing or renewing a human session."""
+    from starlette.responses import JSONResponse
+
+    try:
+        permissions = set(storage.get_user_permissions(user_id))
+    except Exception:
+        log.warning("Session permission storage unavailable for user %s", user_id, exc_info=True)
+        return JSONResponse({"error": "Permission storage unavailable"}, status_code=503)
+    if not permissions:
+        return JSONResponse({"error": "User has no active permissions"}, status_code=403)
+    return permissions
+
+
+def _can_refresh_session(source: str, scopes: frozenset[str]) -> bool:
+    """Only human role-derived credentials use the public session renewal path."""
+    return source in {"password", "oidc"} and "service" not in scopes
 
 
 def user_has_permission(user_id: str, permission: str, *, storage: Any = None) -> bool:
@@ -615,8 +636,7 @@ def _permissions_to_scopes(permissions: set[str]) -> frozenset[str]:
     """Derive legacy scopes from a granular permission set."""
     scopes: set[str] = set()
     if not permissions:
-        scopes.add("read")
-        return frozenset(scopes)
+        return frozenset()
     for perm in permissions:
         if perm in VALID_SCOPES and perm != "service":
             scopes.update(SCOPE_HIERARCHY.get(perm, {perm}))
@@ -1671,7 +1691,7 @@ class AuthMiddleware:
 async def handle_auth_login(request: Request, audience: str, cookie_name: str) -> Response:
     """Shared ``POST /api/auth/login`` handler.
 
-    Authenticates via username:password or legacy token exchange, returning
+    Authenticates via username:password or a raw stored API token, returning
     a JWT and setting the auth cookie.  *audience* selects the JWT ``aud``
     claim (``JWT_AUD_SERVER`` or ``JWT_AUD_CONSOLE``).
     """
@@ -1712,7 +1732,7 @@ async def handle_auth_login(request: Request, audience: str, cookie_name: str) -
 
     if username and password and storage is not None:
         # Enforce OIDC-only mode: reject password login when disabled
-        oidc_config = getattr(request.app.state, "oidc_config", None)
+        oidc_config = oauth_context(request.app.state).oidc_config
         if oidc_config and oidc_config.enabled and not oidc_config.password_enabled:
             return JSONResponse(
                 {"error": "Password login is disabled — use SSO"},
@@ -1721,7 +1741,9 @@ async def handle_auth_login(request: Request, audience: str, cookie_name: str) -
         user = storage.get_user_by_username(username)
         if user and verify_password(password, user["password_hash"]):
             # Derive scopes and permissions from assigned roles
-            perms = _load_user_permissions(storage, user["user_id"])
+            perms = _session_permissions(storage, user["user_id"])
+            if isinstance(perms, JSONResponse):
+                return perms
             scopes = _permissions_to_scopes(perms)
             result = AuthResult(
                 user_id=user["user_id"],
@@ -1730,17 +1752,10 @@ async def handle_auth_login(request: Request, audience: str, cookie_name: str) -
                 permissions=frozenset(perms),
             )
     elif body.get("token"):
-        result = _authenticate_token(
-            body["token"],
-            jwt_secret=jwt_secret,
-            jwt_audience=audience,
-            storage=storage,
-        )
-        # Enrollment JWTs are capabilities for the protected ACME responder,
-        # not general service credentials.  In particular, never let the
-        # legacy token-exchange path extend one into a fresh 24-hour session.
-        if result is not None and result.token_source == TLS_ACME_TOKEN_SOURCE:
-            result = None
+        # JWT exchange would bypass live-role renewal checks and reset expiry.
+        token = body["token"]
+        if isinstance(token, str) and token.startswith(TOKEN_PREFIX) and storage is not None:
+            result = _authenticate_api_token(token, storage)
 
     if result is None:
         # Record failed attempt for rate limiting
@@ -1764,7 +1779,12 @@ async def handle_auth_login(request: Request, audience: str, cookie_name: str) -
 
     role = "full" if result.has_scope("write") else "read"
     scopes_str = ",".join(sorted(result.scopes))
-    resp_body: dict[str, str] = {"status": "ok", "role": role, "scopes": scopes_str}
+    resp_body: dict[str, Any] = {
+        "status": "ok",
+        "role": role,
+        "scopes": scopes_str,
+        "can_refresh": _can_refresh_session(result.token_source, result.scopes),
+    }
     if result.permissions:
         resp_body["permissions"] = ",".join(sorted(result.permissions))
     if jwt_token:
@@ -1803,7 +1823,7 @@ async def handle_auth_status(request: Request) -> Response:
             log.warning("Failed to check user existence for auth status", exc_info=True)
 
     # OIDC configuration
-    oidc_config = getattr(request.app.state, "oidc_config", None)
+    oidc_config = oauth_context(request.app.state).oidc_config
     oidc_enabled = bool(oidc_config and oidc_config.enabled)
 
     resp: dict[str, Any] = {
@@ -1879,8 +1899,8 @@ async def handle_auth_setup(request: Request, audience: str, cookie_name: str) -
         )
 
     # Derive permissions from roles
-    perms = _load_user_permissions(storage, user_id)
-    if not perms:
+    perms = _session_permissions(storage, user_id)
+    if isinstance(perms, JSONResponse):
         log.error(
             "First user %s has no permissions after role assignment — aborting setup", user_id
         )
@@ -1905,12 +1925,13 @@ async def handle_auth_setup(request: Request, audience: str, cookie_name: str) -
             version=jwt_version_slot(),
         )
 
-    resp_body: dict[str, str] = {
+    resp_body: dict[str, Any] = {
         "status": "ok",
         "user_id": user_id,
         "username": username,
         "role": "full",
         "scopes": ",".join(sorted(scopes)),
+        "can_refresh": _can_refresh_session("password", scopes),
     }
     if perms:
         resp_body["permissions"] = ",".join(sorted(perms))
@@ -1940,6 +1961,8 @@ async def handle_auth_whoami(request: Request, cookie_name: str) -> Response:
 
     resp: dict[str, Any] = {
         "user_id": auth_result.user_id,
+        "scopes": ",".join(sorted(auth_result.scopes)),
+        "can_refresh": _can_refresh_session(auth_result.token_source, auth_result.scopes),
     }
     # Surface the human username / display name for the UI — ``user_id`` is an
     # opaque uuid, not something to show in the footer.  Best-effort: a storage
@@ -1977,7 +2000,7 @@ async def handle_auth_whoami(request: Request, cookie_name: str) -> Response:
 async def handle_auth_refresh(request: Request, audience: str, cookie_name: str) -> Response:
     """Shared ``POST /api/auth/refresh`` handler — re-mint the auth cookie.
 
-    Requires a currently-valid auth cookie (auth middleware enforces).
+    Requires a currently-valid, non-service password/OIDC session.
     Re-resolves the user's permissions from storage so a role change
     propagates within one refresh cycle (rather than persisting until
     the original token's natural expiry).  Returns the same JSON shape
@@ -1996,37 +2019,20 @@ async def handle_auth_refresh(request: Request, audience: str, cookie_name: str)
     auth_result: AuthResult | None = getattr(request.state, "auth_result", None)
     if not auth_result or not auth_result.user_id:
         return JSONResponse({"error": "Not authenticated"}, status_code=401)
+    if not _can_refresh_session(auth_result.token_source, auth_result.scopes):
+        return JSONResponse({"error": "Credential cannot renew a human session"}, status_code=403)
 
     jwt_secret = getattr(request.app.state, "jwt_secret", "")
     storage = getattr(request.app.state, "auth_storage", None)
 
-    # Re-resolve permissions so revoked / promoted users see the change
-    # within one refresh cycle.  Call storage.get_user_permissions
-    # directly (not _load_user_permissions) so we can distinguish a
-    # genuine empty result (user deleted / role-stripped → 403) from a
-    # transient storage failure (fall back to in-token claims, better
-    # than logging the session out mid-flight).
+    # An outage must not extend stale claims. The existing cookie remains valid
+    # until expiry, so the browser can retry a 503 without treating it as logout.
     user_id = auth_result.user_id
-    perms: frozenset[str] = auth_result.permissions
-    scopes: frozenset[str] = auth_result.scopes
-    if storage is not None:
-        try:
-            fresh_perms = storage.get_user_permissions(user_id)
-        except Exception:
-            log.warning(
-                "Refresh: storage unavailable for permission re-resolve; "
-                "falling back to in-token claims for %s",
-                user_id,
-                exc_info=True,
-            )
-        else:
-            if not fresh_perms and not auth_result.has_scope("service"):
-                return JSONResponse(
-                    {"error": "User has no active permissions"},
-                    status_code=403,
-                )
-            perms = frozenset(fresh_perms)
-            scopes = _permissions_to_scopes(set(perms))
+    resolved = _session_permissions(storage, user_id)
+    if isinstance(resolved, JSONResponse):
+        return resolved
+    perms = frozenset(resolved)
+    scopes = _permissions_to_scopes(resolved)
 
     if not jwt_secret:
         return JSONResponse({"error": "JWT signing not configured"}, status_code=503)
@@ -2034,7 +2040,7 @@ async def handle_auth_refresh(request: Request, audience: str, cookie_name: str)
     new_token = create_jwt(
         user_id=user_id,
         scopes=scopes,
-        source=auth_result.token_source or "refresh",
+        source=auth_result.token_source,
         secret=jwt_secret,
         audience=audience,
         permissions=perms,
@@ -2048,6 +2054,7 @@ async def handle_auth_refresh(request: Request, audience: str, cookie_name: str)
         "scopes": ",".join(sorted(scopes)),
         "user_id": user_id,
         "jwt": new_token,
+        "can_refresh": _can_refresh_session(auth_result.token_source, scopes),
     }
     if perms:
         resp_body["permissions"] = ",".join(sorted(perms))
@@ -2090,7 +2097,7 @@ async def handle_oidc_authorize(request: Request, audience: str) -> Response:
     """Shared ``GET /api/auth/oidc/authorize`` handler — redirect to IdP."""
     from starlette.responses import JSONResponse, RedirectResponse
 
-    oidc_config = getattr(request.app.state, "oidc_config", None)
+    oidc_config = oauth_context(request.app.state).oidc_config
     if oidc_config is not None and not oidc_config.enabled:
         # Self-heal a transient boot-time discovery outage: the LOGIN path is a
         # rediscovery trigger too, not just the obo mint path. Without this, a
@@ -2098,7 +2105,7 @@ async def handle_oidc_authorize(request: Request, audience: str) -> Response:
         # would keep login dark until an operator restart — the exact symptom
         # maybe_rediscover_oidc exists to fix. No-op unless discovery_retryable.
         await maybe_rediscover_oidc(request.app.state)
-        oidc_config = getattr(request.app.state, "oidc_config", None)
+        oidc_config = oauth_context(request.app.state).oidc_config
     if not oidc_config or not oidc_config.enabled:
         return JSONResponse({"error": "OIDC not configured"}, status_code=404)
 
@@ -2188,13 +2195,13 @@ async def handle_oidc_callback(request: Request, audience: str, cookie_name: str
     """Shared ``GET /api/auth/oidc/callback`` handler — exchange code, provision user, issue JWT."""
     from starlette.responses import JSONResponse, RedirectResponse
 
-    oidc_config = getattr(request.app.state, "oidc_config", None)
+    oidc_config = oauth_context(request.app.state).oidc_config
     if oidc_config is not None and not oidc_config.enabled:
         # Self-heal a transient boot-time discovery outage on the login path too
         # (see handle_oidc_authorize). A user mid-flow whose authorize landed on
         # a recovered node can still complete the callback here.
         await maybe_rediscover_oidc(request.app.state)
-        oidc_config = getattr(request.app.state, "oidc_config", None)
+        oidc_config = oauth_context(request.app.state).oidc_config
     if not oidc_config or not oidc_config.enabled:
         return JSONResponse({"error": "OIDC not configured"}, status_code=404)
 
@@ -2316,12 +2323,16 @@ async def handle_oidc_callback(request: Request, audience: str, cookie_name: str
         _record_oidc_failure()
         return RedirectResponse("/?oidc_error=Authentication+failed", status_code=302)
 
+    perms = await asyncio.to_thread(_session_permissions, storage, user["user_id"])
+    if isinstance(perms, JSONResponse):
+        return perms
+
     # Capture the IdP refresh token as the user's single OBO credential
     # (issue #551).  Best-effort: capture failure must not block login —
     # the mint path surfaces a missing credential on the reconnect rail.
     if oidc_config.capture_user_credential:
         idp_refresh_token = tokens.get("refresh_token")
-        token_store = getattr(request.app.state, "mcp_token_store", None)
+        token_store = oauth_context(request.app.state).token_store
         if not isinstance(idp_refresh_token, str) or not idp_refresh_token:
             log.info(
                 "oidc.capture: no refresh_token in token response (user=%s) — "
@@ -2362,8 +2373,7 @@ async def handle_oidc_callback(request: Request, audience: str, cookie_name: str
                     context="oidc-capture",
                 )
 
-    # Load permissions and issue Turnstone JWT
-    perms = await asyncio.to_thread(_load_user_permissions, storage, user["user_id"])
+    # Issue the role-derived Turnstone JWT.
     scopes = _permissions_to_scopes(perms)
     jwt_token = ""
     if jwt_secret:

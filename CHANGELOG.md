@@ -14,15 +14,348 @@ frozen.
 
 ## [Unreleased]
 
+> **Before upgrading:** migration 077 renames `mcp_user_tokens` to `oauth_tokens` and its
+> `server_name` column to `token_key`, preserving existing keys and encrypted data. Processes
+> running older code cannot use this OAuth storage until their code is upgraded; OAuth operations
+> on those processes can fail between migration and replacement. MCP API fields and token-keyring
+> configuration names are unchanged. See [Shared OAuth storage](docs/oauth-storage.md).
+
 ### Added
 
-- **Task-agent compaction.** Long-running agents now receive the same soft
-  warning, hard compaction, recursive overflow recovery, and visible progress
-  as the foreground while retaining bounded execution evidence for cancellation
-  disposition and task recall. The generalized `compaction` lifecycle targets
-  either the workstream or a parent task card; task compaction is transient and
-  never persists the agent's private summary. Python and TypeScript SDKs expose
-  the target fields.
+- **Anthropic workspace scoping per model definition.** An organization-level Anthropic API key
+  in a multi-workspace organization needs the `anthropic-workspace-id` header on every request.
+  The model editor gains a Workspace ID field for the `anthropic` and `anthropic-compatible`
+  providers, stored as `capabilities.server_compat.anthropic_workspace_id`; the registry pins it
+  on the alias's client so model turns, the Detect probe, the doctor check, and delegated-credential
+  calls all carry it. Values must be visible ASCII of at most 128 characters; the console refuses
+  anything else, or a value on a provider that does not speak the Anthropic protocol.
+
+### Changed
+
+- **Independent OAuth runtime.** MCP and model authentication share a process-owned runtime
+  for token requests, credential rotation and durable writes. Model authentication works without
+  an MCP manager and stays available when a persona disables MCP tools.
+- **Shared delegated-auth modules.** OAuth/OIDC protocol code, generic encrypted token storage,
+  and model-provider mint orchestration now have separate homes from MCP consent and transport.
+- **Shared OAuth token storage.** MCP grants and model mint caches now use consumer-neutral
+  storage names, and model lifecycle purges delete only their token rows. Shared operator
+  guidance covers the deployment keyring, rotation, and credential lifecycle.
+- **Python 3.13 minimum for Turnstone 1.9.** Python 3.11 and 3.12 are no longer supported; 1.8 is
+  the last series that accepts them. Native installations must recreate their virtual environment
+  with Python 3.13 or newer before upgrading. CI tests Python 3.13 and 3.14, and Docker images
+  already include Python 3.14.
+- **Anthropic SDK v1 and its HTTPX2 transport are now required (#1050).** The dependency is
+  `anthropic>=1,<2`; the temporary `<1` cap is gone. Native Anthropic and anthropic-compatible
+  streams normalize the SDK's HTTPX2 connection deaths through the same retry boundary as the
+  OpenAI lanes, including a wire failure observed after a model-registry reload closed the client
+  from another thread. SDK v1 removed the `temperature`, `top_p`, and `top_k` request parameters, so
+  capability-gated temperature now reaches the wire through the request's `extra_body` with
+  unchanged send/omit semantics, and an operator `server_compat.extra_body` pin of the same key
+  keeps precedence over the session value. Anthropic connections follow HTTPX2's operating-system
+  trust store by default, as OpenAI connections already do; deployments that relied on a modified
+  `certifi` bundle must install that CA in the system store or set `SSL_CERT_FILE` /
+  `SSL_CERT_DIR`.
+- **Credential headers are refused in `extra_headers`.** Both SDKs merge caller headers over
+  their own credential header case-insensitively, even over a `with_options(api_key=...)`
+  delegated credential, so an injected `x-api-key` or `Authorization` header would silently
+  replace it. Every provider adapter now raises at request assembly instead; delegated
+  credentials ride `with_options(api_key=...)` only.
+
+### Fixed
+
+- **Context-window stop reason.** A response that ends with Anthropic's
+  `model_context_window_exceeded` stop reason was persisted as a clean completion, with no warning
+  and no compaction. It now surfaces as the same context overflow an over-long request already
+  produces, so the conversation is compacted and the turn retried for a complete answer.
+- **Console forms on narrow panes.** The rule that collapses two-column form rows to one column
+  on a narrow pane never applied: it was declared above the base rule it needed to override, and a
+  container query adds no specificity. It now sits after it, so a tight split or a phone-width
+  pane gets one column with an even rhythm between fields, and the model editor's provenance line
+  wraps as a sentence instead of shredding the model id. Capability tiles stay two-up.
+- **Label hints in the dark theme.** The small hint next to a form label was dimmed below the
+  4.5:1 contrast floor; it now renders at full opacity in both themes, and the explanatory notes
+  that stand on their own keep a subordinate size and colour instead of inheriting body text.
+- **MCP OAuth consent return URLs.** Malformed URLs no longer abort consent; the callback
+  falls back to the home page when the return URL contains invalid ports or brackets.
+- **MCP submissions during shutdown.** Pool priming, catalog eviction and static server
+  reconnection tolerate the loop closing between admission and scheduling. Rejected coroutines
+  are closed, and reconnection reports its normal failure instead of an internal attribute error.
+- **Per-user MCP OAuth refresh.** Discovery and refresh requests now use their owner's HTTP
+  client, preventing cross-loop failures after browser sign-in.
+- **OAuth cancellation and shutdown.** Cancelled requests settle started token writes before
+  releasing their runtime locks. Bounded shutdown tracks advisory-lock workers, and unavailable
+  runtimes return transient/no-token results without revoking grants or changing backoff.
+
+## [1.8.3]
+
+Turnstone 1.8.3 makes scheduled work easier to launch, keeps conversations and node placement intact
+across restarts, strengthens sign-in and session permissions, and improves the everyday browser
+controls. It also adds GPT-6 Astra support and downloadable previews.
+
+> **Before upgrading:** this release advances the database schema from migration 072 to 076, adding
+> schedule time zones, correcting stored one-shot times, and recording channel owners and required
+> execution nodes. Migrations run automatically. Existing recurring schedules keep their UTC timing;
+> edit their time zone to switch to local time. Older Discord threads without a saved invoker need
+> a new `/ask` conversation. An administrator must assign roles to local accounts that have none.
+
+### Added
+
+- **Scheduled tasks from the dashboard (#1090).** Choose Scheduled in the launcher, enter the task,
+  and pick Daily, Weekly, Monthly, Interval, Once, or Cron. The launcher and Admin Schedules share
+  a timing builder showing upcoming runs in your local time; saving confirms the first run.
+- **Recurring schedules in your time zone (#1091, #1097).** Schedules created in the browser use its
+  time zone and retain it when edited. Daily, weekly, and monthly times follow daylight-saving
+  changes, with a fixed time firing once during the repeated fall-back hour. The API and both SDKs
+  accept a time zone. Invalid zones and impossible dates are rejected with an explanation.
+- **GPT-6 Astra.** The OpenAI provider recognizes `gpt-6-astra`, including its context and output
+  limits, reasoning levels, vision, PDF input, tool search, and mid-conversation instructions.
+  Responses history also preserves the distinction between commentary and final answers, and their
+  order around tool calls, independently of whether reasoning replay is enabled.
+- **Visible approval reminders.** A persistent status-bar chip counts pending approvals and reveals
+  the waiting card, including cards inside collapsed task agents. Coordinators also have a clickable
+  approval count for child workstreams.
+- **Preview downloads.** Download the original file from a preview, including the complete table
+  when the displayed data is sorted or capped. Downloads retain the source filename and stay tied to
+  the originating workstream and node after navigation or reload.
+
+### Changed
+
+- **Clearer pane controls.** Each tab has a dismiss button: `−` hides a regular split pane while
+  keeping its tab; `×` closes a closable tab or preview. A chevron opens the pane menu with mouse
+  or keyboard. The active tab and pane agree visually, hidden tabs remain closable, and controls
+  stay visible when the tab strip overflows.
+- **Reasoning progress with elapsed time.** Interactive and coordinator views share a Reasoning
+  indicator and live clock in both Default and Compact modes. The clock measures what the browser
+  observed; restored history does not invent a duration.
+- **More readable light-theme indicators (#1092, #1094).** Darker accent colors improve contrast for
+  launcher labels, badges, buttons, and approval reminders.
+
+### Fixed
+
+- **Schedule dispatch and completion (#1099).** A firing is recorded as successful only after a node
+  creates the workstream. Definite failures retry about once a minute for five minutes, keeping
+  that deadline across console restarts. Uncertain results and partial fan-out success are reported
+  without retrying jobs that may already be running. One-shot status reflects whether the run
+  happened, including after re-arming or conversion from cron.
+- **One-shot times and schedule validation (#1096, #1098).** One-shot schedules honor their UTC
+  offset, including schedules stored before upgrading. Explicit null fields are rejected with
+  the field named, preventing accidental disabling or names saved as `"None"`.
+- **Discord and Slack conversation recovery (#1067).** Restarts, idle eviction, and missing event
+  streams no longer discard a channel's saved conversation. The next authorized message restores its
+  history and subscription. Recovery uses the exact saved identity and preserves the route when a
+  node is temporarily unreachable; concurrent recovery cannot overwrite another replacement.
+- **Persistent node placement (#1106).** A workstream explicitly assigned to a node stays there
+  after restart, close, idle timeout, or eviction. Reopening and routing honor that requirement
+  instead of silently moving execution. Forks inherit it unless a new destination is chosen.
+- **Reopening without an extra turn.** Restoring a workstream no longer launches a redundant
+  memory search. A message sent during reopening starts its own turn.
+- **Empty model completions (#1070).** A response with no answer or tool call now retries within a
+  bounded budget when no server-side tools may have run. Otherwise it reports an actionable error
+  instead of silently completing. Provider refusals remain visible.
+- **MCP timeouts (#951).** A caller's wait deadline cancels its local waiter without marking the
+  server unhealthy or opening its circuit breaker. Server-reported timeouts still count as failures.
+- **MCP OAuth registration and refresh (#1081, #1082).** Servers keep their resolved issuer when
+  discovery metadata comes from cache, so token refresh uses the right issuer. Client registration
+  no longer sends an unrelated resource parameter that authorization servers may reject.
+- **Shared Docker authentication setup (#1062, #1064).** Both Docker stacks can mount one private
+  `config.toml` for the console and nodes, sharing the encryption key and callback configuration for
+  MCP OAuth. The installer can prepare it once and preserves it on reruns. The guides cover local
+  login, SSO, delegated access, and remote callback registration.
+- **Operator access to saved history.** Authorized project members can list and reopen interactive
+  history without coordinator administration permissions. Read-only users can inspect and export
+  history; reopening or deleting requires write access. Nodes also enforce project and coordinator
+  permissions when requests arrive directly or through the console.
+- **Sign-in recovery on page load.** Rejected or outdated credentials reliably return the browser to
+  sign-in, including when the initial identity check races other requests. An older response cannot
+  erase a newer authenticated session.
+
+### Security
+
+- **Session creation and renewal use current permissions.** Password and OIDC sessions require
+  active role permissions. Permission-store outages return a retryable error without extending stale
+  permissions or clearing the existing cookie. Only human password/OIDC sessions can renew through
+  the public refresh endpoint. API-token sessions retain their explicit scopes and fixed expiry;
+  login no longer exchanges JWTs for fresh sessions. `turnstone-admin create-user` assigns viewer
+  access explicitly.
+- **Discord thread ownership survives recovery.** Only the original linked invoker can continue or
+  close the conversation. Another linked user cannot claim a bot-owned thread.
+
+## [1.8.2]
+
+Turnstone 1.8.2 moves model endpoints entirely into model definitions and
+retires the server's bootstrap endpoint flags, fixes MCP OAuth discovery for
+servers and issuers whose identity carries a path, teaches `web_fetch` to read
+PDFs, and gives every tool result one honest size limit. It includes no
+database schema migrations. Operators who start `turnstone-server` with
+`--base-url`, `--api-key`, `--provider` or `--model`, or who still carry an
+`[api]` section in `config.toml`, should read the **Removed** section before
+upgrading.
+
+### Added
+
+- **Claude Fable 5.1 (#1076).** The Anthropic lane knows `claude-fable-5-1`:
+  1M context, 128K output, adaptive thinking, the full effort ladder, web
+  search, tool search, vision, PDF and mid-conversation system messages. New
+  Anthropic organizations reject replayed thinking that predates an edit to
+  the conversation prefix; Turnstone opts into the documented degrade mode,
+  so such blocks are dropped server-side and unbilled and the request
+  proceeds instead of failing.
+- **PDF support in `web_fetch` (#1055).** A fetched response that is a PDF
+  is read the same way an attached PDF is: natively when the active model
+  accepts documents, as page images for a vision model, through configured
+  perception, and otherwise by local text extraction in an isolated worker
+  bounded by memory, CPU, wall time and output size. When none of those can
+  read the document the tool returns an explicit error instead of answering
+  from an empty page. Fetched PDFs are request-local and never enter
+  conversation history or attachment storage. Hardened containers need a
+  writable `/tmp` and a seccomp policy that permits the worker's
+  process-and-limit syscalls; see `docs/tools.md`.
+- **MCP OAuth discovery for servers on a private network.** The new
+  `mcp.oauth_allow_private_network` setting (console Settings → MCP,
+  default off) lets an MCP server at an internal address complete OAuth
+  discovery. It applies only to what the operator typed on the row — the
+  server URL and the authorization-server override — so an authorization
+  server named by a fetched document is still refused when it is private,
+  and a remote server cannot reach into the deployment's own network. Cloud
+  metadata, link-local, multicast and reserved addresses stay refused, and
+  per-user bearers still require `https://`. A refusal names the setting
+  that would allow it.
+
+### Changed
+
+- **One size limit for tool results (#1075).** Every place a tool result,
+  web page, search snippet, skill clip or reasoning display was cut now
+  uses the same rule: the limit includes its marker, and the marker
+  reports how much the producer actually returned rather than blaming the
+  limit. In automatic mode each result receives 20% of the batch's
+  remaining input budget, capped at 20% of the context window, and the
+  `tools.truncation` help text says so. Long `bash` and `diff_file`
+  output keeps its head and tail edges rather than buffering the whole
+  capture. A `bash_output` read returns whole lines up to the cap and reports
+  how many remain unread for the next call. A stored setting outside a
+  range the registry has since tightened is clamped on load with a
+  warning, and shown clamped in the admin listing, instead of silently
+  reverting to the default.
+- **A model definition that leaves `api_key` empty on a local server**
+  (`openai-compatible` / `anthropic-compatible`) resolves its bearer the way
+  the server's old `--api-key` default did: the SDK's environment variable
+  when set, otherwise a placeholder, so vLLM and llama.cpp definitions keep
+  working without an exported `OPENAI_API_KEY`. Commercial providers keep
+  the SDK environment-variable rule unchanged.
+- **`turnstone-doctor` resolves its own model the way a node does**, from
+  the database definitions and `[models.*]`, instead of seeding one from
+  `[api]`, which a node no longer reads.
+- **A `[models.*]` entry that names neither `base_url` nor `provider`** is
+  skipped with a startup warning. It used to inherit the server's bootstrap
+  endpoint; without one, the default provider would have sent its prompts
+  to the commercial OpenAI API.
+
+### Removed
+
+- **`turnstone-server` no longer takes `--base-url`, `--api-key`,
+  `--provider` or `--model`, and no longer reads `[api]` from
+  `config.toml` (#1052).** Model endpoints live in the console Models tab
+  and in `[models.*]` entries, each with its own `base_url` and `api_key`.
+  A server started with nothing configured boots with an empty registry
+  and picks models up live from the console. `compose.yaml` drops the
+  `LLM_BASE_URL` and `MODEL` variables, the Helm chart drops
+  `llm.baseUrl` / `llm.provider` (nothing read their environment
+  variables), and the Terraform module drops `llm_base_url`. A
+  `config.toml` that still carries `[api]` gets a startup warning naming
+  the replacement. The `turnstone` CLI keeps its flags for now (#1085).
+
+### Fixed
+
+- **Context window auto-detection (#1052).** A model definition whose
+  `context_window` is `0` used to inherit whatever window the server had
+  detected on its bootstrap endpoint at boot: 32768 whenever `--model` was
+  passed or that endpoint was unreachable, and the wrong endpoint's number
+  otherwise. It is now resolved per definition, at startup and on every
+  hot-reload: from the provider capability table for Anthropic, OpenAI and
+  xAI, and by asking the definition's own endpoint for local servers and
+  gateways (vLLM, llama.cpp, OpenRouter, Together, Fireworks, Groq and
+  Mistral all report it). Identical definitions share one probe, probes run
+  concurrently under a five-second budget, and when a reload's probe fails
+  the window the running registry already detected is kept, so a backend
+  mid-restart never shrinks live sessions. A definition that cannot be
+  resolved falls back to 32768 with a startup warning naming the alias and
+  the reason. The server, the console and the doctor resolve identically.
+  The console Detect button no longer offers a commercial model's window
+  for a local server, and when the endpoint reports none it fills in the
+  32768 the node would use and says so. A definition created through the
+  admin API without a `context_window` is stored as auto-detect rather than
+  a literal 32768, a local-server definition without a `base_url` is
+  refused at save time, and node hot-reloads are serialised and keep the
+  running registry when a load fails.
+- **MCP OAuth discovery for servers and issuers with paths (#1061, #1063).**
+  A server or authorization server whose identity carries a path never
+  resolved, because metadata URLs kept only the origin. Protected-resource
+  metadata is now tried at the RFC 9728 path-specific location first and
+  the origin-level location second, following one `WWW-Authenticate`
+  challenge per location, and each document must declare the identifier
+  its own URL was derived from. Authorization-server metadata is tried at
+  the locations MCP lists, and a candidate wins only after its whole
+  document validates, so a catch-all response cannot shadow the document
+  that describes the issuer. A document whose `issuer` does not match the
+  requested one is skipped; the templated issuer that multi-tenant
+  providers publish is accepted and logged. Discovery runs under one
+  wall-clock budget. User-scoped server rows store the canonical URL, so a
+  spelling-only change no longer purges user tokens, and every MCP OAuth
+  request asks for JSON so a content-negotiating token endpoint returns it
+  on every grant leg.
+- **Changing a server's authorization server now purges its grants.**
+  Pointing a user-scoped MCP row at a different Authorization Server URL
+  left every per-user grant and pending consent in place, so the next
+  refresh presented tokens issued by the previous server to the new one.
+  The change now purges those rows, so users re-consent against the server
+  now configured, and clears a dynamically registered client id the
+  previous server issued. A pre-registered client id is left alone.
+- **CLI startup failed with a retired-workstream error (#1058).** The
+  interactive `turnstone` CLI reserved a workstream id and then built its
+  session under a different one, so a fresh session could die during
+  construction with `workstream ... was retired`. The reserved id is now
+  carried through, and a subprocess test starts the CLI against a fresh
+  database on every run.
+
+## [1.8.1]
+
+Turnstone 1.8.1 strengthens long-running agent context and stable dependency
+compatibility, adds a quieter transcript view, and makes operator waits
+explicit. It includes no database schema migrations.
+
+### Added
+
+- **Task-agent compaction (#1044).** Long-running agents now receive the same
+  soft warning, hard compaction, recursive overflow recovery, and visible
+  progress as the foreground while retaining bounded execution evidence for
+  cancellation disposition and task recall. The generalized `compaction`
+  lifecycle targets either the workstream or a parent task card; task
+  compaction is transient and never persists the agent's private summary.
+  Python and TypeScript SDKs expose the target fields.
+- **Compact transcript presentation (#1048).** A browser-local Default/Compact
+  control now spans interactive and coordinator views. Compact mode hides
+  completed reasoning and folds fully settled routine tool batches while
+  keeping active, exceptional, and task-agent work visible; live events and
+  restored history use the same presentation rules.
+
+### Changed
+
+- **Configurable tool-approval waits (#1038, #1039).** The new
+  `tools.approval_timeout_seconds` setting defaults to `0` for an indefinite
+  operator wait and accepts positive finite deadlines. Each approval batch
+  snapshots the live value, platform wait limits are respected, and hard
+  deletion still releases outstanding waits.
+
+### Fixed
+
+- **Memory admission during MCP catalog priming (#1046).** First-turn immutable
+  memory-index capture now tolerates several asynchronous resource or prompt
+  catalog invalidations with a bounded, cancellation-aware backoff outside the
+  storage transaction and model-capacity lease.
+- **Anthropic SDK major-version guard (#1049, #1050).** Stable installations now
+  require `anthropic>=0.117,<1`, preventing fresh resolution of the HTTPX2-based
+  v1 SDK before Turnstone's client, sampling, and transport boundaries are
+  deliberately migrated.
 
 ## [1.8.0]
 

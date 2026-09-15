@@ -28,12 +28,13 @@ import json
 import threading
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
 
+from tests._oauth_runtime_helpers import make_oauth_context
 from tests.conftest import _run_on_loop, make_mcp_token_cipher, stop_loop_thread
 from turnstone.core.mcp_client import (
     MCPClientManager,
@@ -41,7 +42,10 @@ from turnstone.core.mcp_client import (
     _make_capturing_http_factory,
 )
 from turnstone.core.mcp_crypto import MCPTokenStore
-from turnstone.core.storage._sqlite import SQLiteBackend
+from turnstone.core.oauth.context import TokenCoordination
+
+if TYPE_CHECKING:
+    from turnstone.core.storage._sqlite import SQLiteBackend
 
 # ---------------------------------------------------------------------------
 # Fixtures and helpers (mirror conventions in test_mcp_user_pool.py)
@@ -49,8 +53,8 @@ from turnstone.core.storage._sqlite import SQLiteBackend
 
 
 @pytest.fixture
-def storage(tmp_path: Any) -> SQLiteBackend:
-    return SQLiteBackend(str(tmp_path / "test.db"))
+def storage(tmp_path: Any, sqlite_backend_factory) -> SQLiteBackend:
+    return sqlite_backend_factory(str(tmp_path / "test.db"))
 
 
 def _seed_oauth_server(
@@ -101,10 +105,12 @@ def _seed_user_token(
 def _make_app_state(storage: SQLiteBackend, *, cipher: Any) -> SimpleNamespace:
     return SimpleNamespace(
         auth_storage=storage,
-        mcp_token_store=MCPTokenStore(storage, cipher, node_id="test"),
-        mcp_oauth_http_client=MagicMock(),
-        mcp_oauth_refresh_locks={},
+        mcp_oauth_coordination=TokenCoordination(),
         mcp_oauth_metadata_cache={},
+        oauth_context=make_oauth_context(
+            token_store=MCPTokenStore(storage, cipher, node_id="test"),
+            http_client=MagicMock(spec=httpx.AsyncClient),
+        ),
     )
 
 
@@ -1198,7 +1204,7 @@ class TestCrossTaskRetryIsolation:
 
 
 class TestRetryTimeoutBudget:
-    """The retry's ``future.result(timeout=...)`` window MUST be reduced
+    """The retry's synchronous wait window MUST be reduced
     by however long the first attempt consumed before raising
     ``_PoolDispatchRetryRequested``.
 
@@ -1219,7 +1225,7 @@ class TestRetryTimeoutBudget:
         self, running_loop_mgr, storage: SQLiteBackend
     ) -> None:
         """First attempt sleeps ~1s before raising the retry signal; the
-        second attempt's ``future.result(timeout=...)`` MUST receive a
+        second attempt's synchronous wait MUST receive a
         value strictly less than the original ``timeout``.
         """
         from turnstone.core.mcp_client import _PoolDispatchRetryRequested
@@ -1704,20 +1710,19 @@ class TestPoolPrimingAndTokenRotation:
 
         from turnstone.core.mcp_oauth import (
             _AMBIGUOUS_ESCALATION_THRESHOLD,
-            MCPOAuthRefreshFailed,
-            _refresh_backoff_state,
-            _RefreshFailureClass,
             get_user_access_token_classified,
         )
+        from turnstone.core.oauth.http import OAuthRefreshError, RefreshFailureClass
+        from turnstone.core.oauth.tokens import _refresh_backoff_state
 
         cipher = make_mcp_token_cipher()
         _seed_oauth_server(storage, name="srv-oauth")
         state = _make_app_state(storage, cipher=cipher)
         store = MCPTokenStore(storage, cipher, node_id="test")
 
-        def _raiser(cls: _RefreshFailureClass) -> Any:
+        def _raiser(cls: RefreshFailureClass) -> Any:
             async def _f(**_kwargs: Any) -> tuple[str, str | None, str | None]:
-                raise MCPOAuthRefreshFailed("boom", failure_class=cls)
+                raise OAuthRefreshError("boom", failure_class=cls)
 
             return _f
 
@@ -1731,7 +1736,7 @@ class TestPoolPrimingAndTokenRotation:
         _seed("perm-user")
         with patch(
             "turnstone.core.mcp_oauth._refresh_and_persist",
-            side_effect=_raiser(_RefreshFailureClass.PERMANENT),
+            side_effect=_raiser(RefreshFailureClass.PERMANENT),
         ):
             perm = await get_user_access_token_classified(
                 app_state=state,
@@ -1746,12 +1751,12 @@ class TestPoolPrimingAndTokenRotation:
 
         # (2) AMBIGUOUS escalation during prime → DEFERRED (token KEPT).
         _seed("amb-user")
-        _refresh_backoff_state(state, "amb-user", "srv-oauth").ambiguous_streak = (
-            _AMBIGUOUS_ESCALATION_THRESHOLD - 1
-        )
+        _refresh_backoff_state(
+            state.mcp_oauth_coordination, "amb-user", "srv-oauth"
+        ).ambiguous_streak = _AMBIGUOUS_ESCALATION_THRESHOLD - 1
         with patch(
             "turnstone.core.mcp_oauth._refresh_and_persist",
-            side_effect=_raiser(_RefreshFailureClass.AMBIGUOUS),
+            side_effect=_raiser(RefreshFailureClass.AMBIGUOUS),
         ):
             amb = await get_user_access_token_classified(
                 app_state=state,
@@ -1766,12 +1771,12 @@ class TestPoolPrimingAndTokenRotation:
 
         # (3) Control: lazy dispatch (default) DOES escalate-revoke the same.
         _seed("amb-lazy")
-        _refresh_backoff_state(state, "amb-lazy", "srv-oauth").ambiguous_streak = (
-            _AMBIGUOUS_ESCALATION_THRESHOLD - 1
-        )
+        _refresh_backoff_state(
+            state.mcp_oauth_coordination, "amb-lazy", "srv-oauth"
+        ).ambiguous_streak = _AMBIGUOUS_ESCALATION_THRESHOLD - 1
         with patch(
             "turnstone.core.mcp_oauth._refresh_and_persist",
-            side_effect=_raiser(_RefreshFailureClass.AMBIGUOUS),
+            side_effect=_raiser(RefreshFailureClass.AMBIGUOUS),
         ):
             lazy = await get_user_access_token_classified(
                 app_state=state,

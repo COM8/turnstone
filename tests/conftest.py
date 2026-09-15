@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -139,10 +140,12 @@ def resolve_when_pending(ui: Any, *args: Any, **kwargs: Any) -> _PendingResolver
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
+    from pathlib import Path
 
     from turnstone.core.mcp_client import MCPClientManager, StaticServerState
-    from turnstone.core.mcp_crypto import MCPTokenCipher
-    from turnstone.core.oidc import OIDCConfig
+    from turnstone.core.oauth.oidc import OIDCConfig
+    from turnstone.core.storage._sqlite import SQLiteBackend
+    from turnstone.core.token_store.crypto import TokenCipher
 
 
 # A background daemon (e.g. title generation) can log into pytest's per-test
@@ -198,7 +201,33 @@ def _no_leaked_threads(request: pytest.FixtureRequest) -> Iterator[None]:
         )
 
 
-def make_mcp_token_cipher() -> MCPTokenCipher:
+@pytest.fixture(autouse=True)
+def _close_oauth_runtimes(
+    monkeypatch: pytest.MonkeyPatch, _no_leaked_threads: None
+) -> Iterator[None]:
+    """Own and join OAuth runtimes created by adapter fixtures or lazy startup."""
+    from tests._oauth_runtime_helpers import adapter_runner
+    from turnstone.core.oauth.runtime import OAuthRuntime
+
+    runtimes: list[OAuthRuntime] = []
+    start = OAuthRuntime.start
+
+    def tracked_start(runtime: OAuthRuntime) -> None:
+        if runtime not in runtimes:
+            runtimes.append(runtime)
+        start(runtime)
+
+    monkeypatch.setattr(OAuthRuntime, "start", tracked_start)
+    runner = asyncio.Runner()
+    token = adapter_runner.set(runner)
+    yield
+    for runtime in reversed(runtimes):
+        runtime.shutdown()
+    runner.close()
+    adapter_runner.reset(token)
+
+
+def make_mcp_token_cipher() -> TokenCipher:
     """Build a single-key MCP token cipher for tests.
 
     Used by test files that need to exercise ``MCPTokenStore`` round-
@@ -209,10 +238,10 @@ def make_mcp_token_cipher() -> MCPTokenCipher:
 
     from cryptography.fernet import Fernet
 
-    from turnstone.core.mcp_crypto import MCPTokenCipher, MCPTokenCipherConfig
+    from turnstone.core.token_store.crypto import TokenCipher, TokenCipherConfig
 
     raw = base64.urlsafe_b64decode(Fernet.generate_key())
-    return MCPTokenCipher(MCPTokenCipherConfig(keys=(raw,)))
+    return TokenCipher(TokenCipherConfig(keys=(raw,)))
 
 
 def _seed_static_state(mgr: MCPClientManager, name: str, **overrides: Any) -> StaticServerState:
@@ -299,12 +328,19 @@ def _wait_tcp_ready(port: int, timeout: float) -> bool:
     return _poll_until(lambda: _tcp_accepts(port), timeout)
 
 
-def _wait_session_live(mgr: MCPClientManager, name: str, timeout: float) -> bool:
-    """Poll until static server *name* has a live session (live tests)."""
+def _wait_session_live(
+    mgr: MCPClientManager, name: str, timeout: float, *, previous_session: object | None = None
+) -> bool:
+    """Poll for an initialized session other than *previous_session*.
+
+    After a server restart the old session can remain installed until its
+    asynchronous teardown finishes; its presence is not proof of recovery.
+    """
 
     def _live() -> bool:
         state = mgr._static_servers.get(name)
-        return state is not None and state.session is not None
+        session = state.session if state is not None else None
+        return session is not None and session is not previous_session
 
     return _poll_until(_live, timeout)
 
@@ -331,7 +367,7 @@ def make_oidc_test_config(**overrides: Any) -> OIDCConfig:
     Shared between ``test_oidc.py`` and ``test_oidc_handlers.py`` so the
     defaults (including the now-required ``redirect_base``) stay aligned.
     """
-    from turnstone.core.oidc import OIDCConfig
+    from turnstone.core.oauth.oidc import OIDCConfig
 
     defaults: dict[str, Any] = {
         "enabled": True,
@@ -405,15 +441,59 @@ def fresh_pg_url(request: pytest.FixtureRequest) -> Iterator[Any]:
         admin.dispose()
 
 
+@pytest.fixture(scope="session")
+def sqlite_schema_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Prepare an empty schema once; tests copy it into their own temporary paths."""
+    from turnstone.core.storage._sqlite import SQLiteBackend
+
+    path = tmp_path_factory.mktemp("sqlite-schema") / "template.db"
+    # Closing the last connection checkpoints WAL before any file is copied.
+    with contextlib.closing(SQLiteBackend(str(path))):
+        pass
+    return path
+
+
+@pytest.fixture(scope="session")
+def sqlite_migrated_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Prepare migration seed data without changing the storage singleton."""
+    from turnstone.core.storage._migrate import run_migrations
+    from turnstone.core.storage._sqlite import SQLiteBackend
+
+    path = tmp_path_factory.mktemp("sqlite-migrated") / "template.db"
+    with contextlib.closing(SQLiteBackend(str(path), create_tables=False)) as storage:
+        run_migrations(storage, "sqlite")
+    return path
+
+
 @pytest.fixture
-def tmp_db(tmp_path):
+def sqlite_backend_factory(request: pytest.FixtureRequest) -> Callable[..., SQLiteBackend]:
+    """Create explicitly SQLite-backed stores and close each after the test.
+
+    Register cleanup before callers seed data or build dependent fixtures so
+    failures during their setup still dispose every pool they opened.
+    """
+    from turnstone.core.storage._sqlite import SQLiteBackend
+
+    def create(path: str, *, create_tables: bool = True) -> SQLiteBackend:
+        backend = SQLiteBackend(path, create_tables=create_tables)
+        request.addfinalizer(backend.close)
+        return backend
+
+    return create
+
+
+@pytest.fixture
+def tmp_db(tmp_path, sqlite_schema_template):
     """Provide a temporary SQLite storage backend (singleton registry)."""
     from turnstone.core.storage import init_storage, reset_storage
 
     db_path = str(tmp_path / "test.db")
     reset_storage()
-    init_storage("sqlite", path=db_path, run_migrations=False)
-    yield db_path
+    if not os.path.exists(db_path):
+        shutil.copyfile(sqlite_schema_template, db_path)
+    # Own the instance even when a test replaces the registry with a mock.
+    with contextlib.closing(init_storage("sqlite", path=db_path, run_migrations=False)):
+        yield db_path
     reset_storage()
 
 
@@ -453,11 +533,15 @@ def storage_backend(request, tmp_path):
         except Exception:
             pass  # best-effort cleanup; reset_storage disposes engine
         finally:
+            backend.close()
             reset_storage()
     else:
         db_path = str(tmp_path / "test.db")
+        if not os.path.exists(db_path):
+            shutil.copyfile(request.getfixturevalue("sqlite_schema_template"), db_path)
         backend = init_storage("sqlite", path=db_path, run_migrations=False)
-        yield backend
+        with contextlib.closing(backend):
+            yield backend
         reset_storage()
 
 

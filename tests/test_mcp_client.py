@@ -9,7 +9,7 @@ import inspect
 import json
 import threading
 import time
-from contextlib import AsyncExitStack, suppress
+from contextlib import suppress
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -944,9 +944,7 @@ class TestServerNameValidation:
 
         async def _run() -> None:
             mgr = MCPClientManager({"my__bad": {"command": "echo"}})
-            async with AsyncExitStack() as stack:
-                mgr._exit_stack = stack
-                await mgr._connect_one("my__bad", {"command": "echo"})
+            await mgr._connect_one("my__bad", {"command": "echo"})
             # Should not have connected
             assert "my__bad" not in mgr._static_servers
             assert mgr.get_tools() == []
@@ -976,8 +974,8 @@ class TestCreateMcpClient:
         with patch("turnstone.core.mcp_client.load_mcp_config", return_value={}):
             assert create_mcp_client(storage=storage) is None
 
-    def test_required_constructs_empty_manager_for_model_auth(self):
-        """Dynamic model auth needs the mint loop even with zero MCP servers."""
+    def test_model_only_host_does_not_construct_empty_mcp_manager(self):
+        """A model-only host owns its token client independently of MCP."""
         from turnstone.core.mcp_client import create_mcp_client
 
         storage = MagicMock()
@@ -986,11 +984,10 @@ class TestCreateMcpClient:
             patch("turnstone.core.mcp_client.load_mcp_config", return_value={}),
             patch("turnstone.core.mcp_client.MCPClientManager") as cls,
         ):
-            result = create_mcp_client(storage=storage, required=True)
+            result = create_mcp_client(storage=storage)
 
-        assert result is cls.return_value
-        cls.assert_called_once_with({})
-        cls.return_value.start.assert_called_once_with()
+        assert result is None
+        cls.assert_not_called()
 
     def test_pool_only_rows_construct_manager(self):
         """Pool-backed rows alone must construct an empty-config manager.
@@ -2840,7 +2837,7 @@ class TestFutureCancellation:
     def test_call_tool_sync_cancels_future_on_timeout(self):
         mgr = self._make_manager_with_session()
         mock_future = MagicMock()
-        mock_future.result.side_effect = concurrent.futures.TimeoutError()
+        mock_future.exception.side_effect = concurrent.futures.TimeoutError()
         with (
             patch("asyncio.run_coroutine_threadsafe", new=_dispatch_stub(mock_future)),
             pytest.raises(TimeoutError, match="timed out"),
@@ -2851,7 +2848,7 @@ class TestFutureCancellation:
     def test_read_resource_sync_cancels_future_on_timeout(self):
         mgr = self._make_manager_with_session()
         mock_future = MagicMock()
-        mock_future.result.side_effect = concurrent.futures.TimeoutError()
+        mock_future.exception.side_effect = concurrent.futures.TimeoutError()
         with (
             patch("asyncio.run_coroutine_threadsafe", new=_dispatch_stub(mock_future)),
             pytest.raises(TimeoutError, match="timed out"),
@@ -2862,7 +2859,7 @@ class TestFutureCancellation:
     def test_get_prompt_sync_cancels_future_on_timeout(self):
         mgr = self._make_manager_with_session()
         mock_future = MagicMock()
-        mock_future.result.side_effect = concurrent.futures.TimeoutError()
+        mock_future.exception.side_effect = concurrent.futures.TimeoutError()
         with (
             patch("asyncio.run_coroutine_threadsafe", new=_dispatch_stub(mock_future)),
             pytest.raises(TimeoutError, match="timed out"),
@@ -2992,21 +2989,23 @@ class TestCircuitBreaker:
         assert "srv" not in mgr._circuit_open_until
         assert "srv" not in mgr._circuit_trip_count
 
-    def test_call_tool_sync_records_failure_on_timeout(self):
+    def test_call_tool_sync_preserves_failure_count_on_caller_timeout(self):
         mgr = MCPClientManager({"test": {"type": "stdio", "command": "echo"}})
         mock_session = MagicMock()
         mock_session.call_tool = MagicMock(return_value="sentinel")
         _seed_static_state(mgr, "test", session=mock_session)
         mgr._loop = MagicMock()
         mgr._tool_map["mcp__test__ping"] = ("test", "ping")
+        mgr._consecutive_failures["test"] = 2
         mock_future = MagicMock()
-        mock_future.result.side_effect = concurrent.futures.TimeoutError()
+        mock_future.exception.side_effect = concurrent.futures.TimeoutError()
         with (
             patch("asyncio.run_coroutine_threadsafe", new=_dispatch_stub(mock_future)),
             pytest.raises(TimeoutError),
         ):
             mgr.call_tool_sync("mcp__test__ping", {}, timeout=1)
-        assert mgr._consecutive_failures.get("test", 0) == 1
+        assert mgr._consecutive_failures["test"] == 2
+        assert "test" not in mgr._circuit_open_until
 
     def test_call_tool_sync_records_success(self):
         mgr = MCPClientManager({"test": {"type": "stdio", "command": "echo"}})

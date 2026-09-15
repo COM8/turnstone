@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import threading
 from typing import Any
 
@@ -10,6 +11,7 @@ from turnstone.core.providers._openai_chat import OpenAIChatCompletionsProvider
 from turnstone.core.providers._openai_responses import OpenAIResponsesProvider
 from turnstone.core.providers._protocol import (
     CompletionResult,
+    ContextWindowExceededError,
     IncompleteStreamError,
     LLMProvider,
     ModelCapabilities,
@@ -19,13 +21,16 @@ from turnstone.core.providers._protocol import (
     accumulate_tool_call_delta,
     drain_stream,
     merge_usage,
+    refuse_credential_headers,
     thinking_off_template_kwargs,
     transport_guarded,
 )
 from turnstone.core.providers._xai import XAI_DEFAULT_BASE_URL, XAIProvider
 
 __all__ = [
+    "ANTHROPIC_WORKSPACE_HEADER",
     "CompletionResult",
+    "ContextWindowExceededError",
     "IncompleteStreamError",
     "LLMProvider",
     "ModelCapabilities",
@@ -43,6 +48,7 @@ __all__ = [
     "list_known_models",
     "lookup_model_capabilities",
     "merge_usage",
+    "refuse_credential_headers",
     "thinking_off_template_kwargs",
     "transport_guarded",
 ]
@@ -139,7 +145,28 @@ def create_provider(
     )
 
 
-def create_client(provider_name: str, *, base_url: str, api_key: str) -> Any:
+# Providers whose models live on an operator-run server: no capability
+# table, the window comes from the endpoint, and a bearer is optional.
+LOCAL_PROVIDERS: frozenset[str] = frozenset({"openai-compatible", "anthropic-compatible"})
+
+# Bearer an SDK client is built with for a local provider when the
+# definition has no key and the SDK's environment variable is unset. vLLM /
+# llama.cpp ignore it unless started with an API key; the SDKs refuse to
+# construct with neither a key nor their env var.
+LOCAL_PLACEHOLDER_API_KEY = "dummy"
+
+
+# Header that scopes an organization-level Anthropic API key to one workspace.
+# The SDK treats it as a client-level header: set once via ``default_headers``
+# it rides every request the client (and every ``with_options`` copy of it)
+# makes — messages, model listing, the doctor probe — and survives the SDK's
+# per-request header merge.
+ANTHROPIC_WORKSPACE_HEADER = "anthropic-workspace-id"
+
+
+def create_client(
+    provider_name: str, *, base_url: str, api_key: str, workspace_id: str = ""
+) -> Any:
     """Create an SDK client for the given provider.
 
     An empty *api_key* is converted to ``None`` so that the underlying
@@ -147,11 +174,36 @@ def create_client(provider_name: str, *, base_url: str, api_key: str) -> Any:
     ``OPENAI_API_KEY``, ``ANTHROPIC_API_KEY``).  Passing an empty
     string would short-circuit the SDK's env-var check and raise a
     "Missing credentials" error even when the env var is set.
+
+    A local provider with neither a key nor the env var gets
+    :data:`LOCAL_PLACEHOLDER_API_KEY` so the client still constructs; a
+    commercial provider in that state fails the way the SDK dictates.
+
+    *workspace_id* (the definition's ``server_compat.anthropic_workspace_id``)
+    pins the :data:`ANTHROPIC_WORKSPACE_HEADER` on the Anthropic-protocol
+    lanes; an organization-level key in a multi-workspace organization is
+    refused by the API without it.  Ignored for every other provider — the
+    console refuses to store it there.
     """
     resolved_key: str | None = api_key if api_key else None
+    if resolved_key is None and provider_name in LOCAL_PROVIDERS:
+        env_name = (
+            "ANTHROPIC_API_KEY" if provider_name == "anthropic-compatible" else "OPENAI_API_KEY"
+        )
+        if not os.environ.get(env_name):
+            resolved_key = LOCAL_PLACEHOLDER_API_KEY
     if provider_name in ("openai", "openai-compatible", "google", "xai"):
         from openai import OpenAI
 
+        if provider_name == "openai-compatible" and not base_url:
+            # The lane targets an operator-run server; without a base_url the
+            # SDK would default to https://api.openai.com/v1 and send the
+            # prompts meant for that server to the commercial API. Same
+            # posture as the anthropic-compatible arm below.
+            raise ValueError(
+                "openai-compatible requires base_url (the server's /v1 root, "
+                "e.g. http://your-vllm-host:8000/v1)"
+            )
         if not base_url and provider_name == "google":
             from turnstone.core.providers._google import GOOGLE_DEFAULT_BASE_URL
 
@@ -165,9 +217,11 @@ def create_client(provider_name: str, *, base_url: str, api_key: str) -> Any:
         from turnstone.core.providers._anthropic import _ensure_anthropic
 
         anthropic = _ensure_anthropic()
-        kwargs: dict[str, str] = {}
+        kwargs: dict[str, Any] = {}
         if resolved_key is not None:
             kwargs["api_key"] = resolved_key
+        if workspace_id:
+            kwargs["default_headers"] = {ANTHROPIC_WORKSPACE_HEADER: workspace_id}
         if provider_name == "anthropic-compatible":
             # The lane targets local /v1/messages servers; without a
             # base_url the SDK would default to https://api.anthropic.com
@@ -203,7 +257,7 @@ def lookup_model_capabilities(provider: str, model: str) -> dict[str, Any] | Non
     """
     import dataclasses
 
-    if provider in ("openai-compatible", "anthropic-compatible"):
+    if provider in LOCAL_PROVIDERS:
         return None
     prov = create_provider(provider)
     caps = prov.get_capabilities(model)

@@ -9,6 +9,12 @@ mocks, not the unit suite. Two grant legs:
 - **Keycloak / RFC 8693** (`keycloak_e2e.py` + `.sh`) — ephemeral docker, fully
   headless.
 
+The sibling per-user flow (`auth_type=oauth_user`, OAuth 2.1 + PKCE against the
+MCP server's own authorization server) has its own harness in the same idiom:
+
+- **Keycloak / per-user consent** (`oauth_user_e2e.py` + `.sh`) — ephemeral
+  docker, fully headless (the harness submits Keycloak's login form itself).
+
 There is also `entra_spike.py` (raw-OAuth **wire** probe, pre-implementation
 reference) and `entra_setup.sh` (creates the Entra app registrations + writes a
 populated `.env`).
@@ -19,6 +25,27 @@ literal secret in the tree is the ephemeral Keycloak container's throwaway
 `spike-secret`, which lives and dies with the container.
 
 Not part of CI — run by hand when validating the feature against a live IdP.
+
+## Entra setup and reruns
+
+`./scripts/obo-e2e/entra_setup.sh setup` uses Python's standard library and an
+authenticated Azure CLI. It reuses existing registrations, scope IDs and the
+matching client secret saved in `.env`. It repairs stale A/B scope references,
+creates the delegated grants directly and verifies them before replacing `.env`.
+A rejected update or missing grant fails setup; the previous `.env` is preserved.
+Audience C must have no grant to the client so that it remains a useful control.
+
+If `.env` is missing or belongs to another client/tenant, setup adds a secret
+without removing existing credentials. Rerunning setup does not rotate a saved
+secret. An expired or invalid saved secret needs an explicit replacement in
+`.env`; changing credentials during a harness run can invalidate its configuration.
+
+Run setup, source the resulting `.env`, then run `entra_spike.py` and `entra_e2e.py`
+in sequence. Each script logs its checkout revision, dirty state and source hash.
+The product harness also identifies the loaded mint implementation. Token failures
+print HTTP status, OAuth error and numeric Entra codes, excluding response bodies
+and secrets. A transient product result with zero token requests points to failure
+before the token POST; a logged HTTP error identifies the upstream rejection.
 
 ## `entra_e2e.py` — end-to-end product exercise (post-implementation)
 
@@ -69,6 +96,119 @@ scope → classified transient; credential SURVIVES either way); E7 flush→re-m
 Gotcha: dev-mode Keycloak boot is slow on a loaded host — the script now waits on
 kcadm auth (up to ~6 min) rather than a fixed sleep. Port 8091 (8090 = the dev
 console).
+
+Results — RUN 2026-09-03, ALL VERIFIED (exit 0): capture, E1–E7 and M1–M3
+with the same call counts as above, now through the product client factory
+(`json_http_client`, the JSON-preferring `Accept` posture the console and
+nodes use). New check **D1**: authorization-server metadata discovery against
+the realm issuer — a path-bearing issuer, the shape that failed before the
+discovery rework — resolved in 3 probes to the realm's own token endpoint
+with S256 advertised and the issuer confirmed. D1 calls `_fetch_as_metadata`
+directly, so it also catches signature drift no unit test covers: it caught
+the added `deadline` argument on the first run after that change.
+
+## `oauth_user_e2e.py` + `oauth_user_e2e.sh` — per-user OAuth (`auth_type=oauth_user`), headless
+
+The `oauth_user` sibling of `keycloak_e2e.py`. `oauth_user_e2e.sh` spins up
+ephemeral Keycloak, configures the realm (a public PKCE-required client whose
+tokens carry the resource identifier in `aud` through an audience mapper, a
+second client without that mapper, a test user, anonymous dynamic client
+registration), runs the harness, then tears down. The harness drives the REAL
+console OAuth surface — `handle_mcp_oauth_authorize` →
+`handle_mcp_oauth_callback` → `get_user_access_token_classified` →
+`handle_mcp_oauth_revoke_connection`, mounted on the console's own routes with
+the browser client `initialize_mcp_oauth_state` installs — so RFC 9728
+protected-resource metadata, RFC 8414 authorization-server metadata for a
+path-bearing realm issuer, the PKCE code exchange, the refresh grant and RFC
+7009 revocation all happen on the wire. The "MCP server" is a local stub that
+serves only the protected-resource metadata documents and records which
+well-known location was read. No browser: the harness carries Keycloak's
+cookies and submits its login (and, for a registered client, consent) form
+itself. Ports: Keycloak 8092, resource-server stubs 8093 (path-specific) and
+8094 (origin-level only), redirect base 8095 (8090 = the dev console, 8091 =
+the obo harness).
+
+Token lookups run on a real `MCPClientManager` loop with its own HTTP client.
+C6/C7 warm both clients on their owner loops before refreshing against Keycloak,
+then require the token POST to use the MCP client. D5 clears the metadata cache
+and requires both discovery and refresh to use that client. Request hooks also
+record each client's calling loop (L1), so wrong ownership remains detectable
+if a keepalive connection expires. The manager is shut down and its thread
+joined before closing the browser clients and token store.
+
+```bash
+./scripts/obo-e2e/oauth_user_e2e.sh
+```
+
+Results — RUN 2026-09-10, 17 VERIFIED / 0 FAILED (exit 0) with the #963 refresh-client fix:
+C6/C7 refresh on the MCP loop; D5 covers uncached discovery; L1 checks client loop ownership.
+Restoring the original refresh helper in an isolated process reproduces
+`RuntimeError: ... is bound to a different event loop` at C6's token POST. A second control,
+leaving only discovery on the browser client, passes C6/C7 with cached metadata and reproduces
+the same error at D5's discovery GET. Both controls exit 1; each run removes its ephemeral
+container.
+
+Results — RUN 2026-09-06, 15 VERIFIED / 0 FAILED (exit 0) after the #1081 and #1082 fixes:
+D4 verifies that the second row persists its issuer when AS metadata is already cached. N2's callback
+makes exactly one token POST with no PRM fetch; the harness now asserts that request list. D3 registers
+a client and completes consent with a token whose audience carries the resource identifier. Discovery,
+consent, refresh, and revocation checks remain verified. The unchanged baseline reproduced both D4 and
+D3 failures before the fixes (13 VERIFIED / 2 FAILED, exit 1).
+
+Results — RUN 2026-09-03, 13 VERIFIED / 2 FAILED (exit 1), reproduced on
+`main` after the discovery rework merged; both failures are
+product findings, not harness defects, and are listed below. VERIFIED: D1
+discovery through the authorize handler — PRM read at the path-specific
+location only, the realm issuer resolved in 3 probes to its
+`openid-configuration`, issuer persisted on the row; C1 authorize URL (S256,
+`resource=` the canonical row URL, callback derived from `redirect_base`); C2
+consent — headless login, callback 302 to `return_url`, token row persisted as
+ciphertext, `aud` carries the resource; C3 the stored token is live at Keycloak
+(userinfo) and the callback made exactly one request, the code exchange; C4
+cache hit (0 requests); C5 callback replay refused (state single-use, 0
+requests); C6 refresh after a REAL clock expiry (the realm issues 90s tokens;
+the harness waits ~30s for the product's 60s refresh-ahead window) — one token
+POST, no re-discovery, refresh token rotated and written back, new token live;
+C7 force_refresh (one more POST); C8 connections list without secret fields;
+C9 revoke — 204, row gone, lookup `missing`, one POST to the realm's revocation
+endpoint, and a refresh grant with the revoked token then fails
+`invalid_grant` AT KEYCLOAK; N1 a PRM document declaring a sibling resource
+refused (`PRM resource identifier does not match the server URL`), the origin
+fallback probed and 404'd, no authorization-server traffic; N2 a real token
+whose `aud` omits the resource refused at the callback with nothing persisted;
+D2 the origin-level fallback accepted for a server that serves only there.
+
+Product findings from the 2026-09-03 run:
+
+- **D4 issuer not persisted on a warm metadata cache** (#1081).
+  `discover_authorization_server` returns from the in-process metadata-cache hit
+  before reaching the block that writes `oauth_as_issuer_cached`, so any row
+  whose authorization server is already cached (a second server on the same
+  realm) never gets its issuer persisted: its callback, every refresh and the
+  revoke re-read the resource server's PRM document for as long as the cache
+  entry lives (24h), and a refresh then depends on the resource server being up
+  to serve metadata the product already knows. Visible in N2's callback wire
+  (a PRM GET before the token POST) as well. Predates this branch.
+- **D3 dynamic client registration against Keycloak** (#1082). `register_dynamic_client`
+  sends a `resource` member in the RFC 7591 body; Keycloak's OIDC registration
+  endpoint rejects unknown members (`HTTP 400: Invalid json representation for
+  OIDCClientRepresentation. Unrecognized field "resource"`), so
+  `registration_mode=dcr` cannot work against Keycloak at all. With the member
+  removed the same body registers (201, public client) and the consent flow
+  completes on the registered client — verified by hand while building the
+  harness. RFC 7591 §2 says the server MUST ignore metadata it does not
+  understand, but `resource` is not registered client metadata either.
+
+Gotchas: Keycloak marks its cookies `Secure` and a real browser still sends
+them to a loopback origin over http (loopback is a secure context), but
+`http.cookiejar` does not — the harness keeps the jar by hand. Keycloak ignores
+RFC 8707 `resource=`, so the resource identifier reaches `aud` through an
+audience mapper (the realm config does this). For anonymous DCR, Keycloak's
+Trusted Hosts policy sees the docker gateway address, not loopback, as the
+requester, so trust is judged on the registered redirect URI's host instead;
+and its Allowed Client Scopes policy rejects a registration whose `scope`
+names anything that is not a realm client scope (`openid` included), so the
+DCR row is seeded with no scopes.
 
 ## Leg 1 — Entra (`entra_spike.py`) — NEEDS TENANT ACCESS
 
@@ -171,7 +311,7 @@ Findings that feed the design:
 1. **One per-user credential -> N audience tokens: VERIFIED on a second IdP.**
    The substrate is portable; only the grant leg differs per IdP.
 2. **Exchanged tokens are cache-shaped** (short TTL, no RT) — per-server
-   `mcp_user_tokens` rows as short-lived mint cache is the right model.
+   `oauth_tokens` rows as short-lived mint cache is the right model.
 3. **RT rotation happens here too** — newest-RT write-back on every redemption
    is a correctness requirement of the capture layer, not an Entra quirk.
 4. **The IdP-side "delegated grant" has a per-IdP shape**: Entra = API

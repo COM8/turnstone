@@ -149,10 +149,6 @@
   .hatch--shelf[open] {
     animation: shelf-in-sheet 0.2s cubic-bezier(0.2, 0.9, 0.3, 1);
   }
-  .field-pair,
-  .capgrid {
-    grid-template-columns: 1fr;
-  }
 }
 @keyframes shelf-in-sheet {
   from {
@@ -395,8 +391,11 @@
   border-radius: 3px;
 }
 
-/* form cadence — the .admin-modal label/input language, carried verbatim */
-.sh-body label {
+/* form cadence — the .admin-modal label/input language, carried verbatim.
+   .when-builder (the schedule "When" template) carries the same cadence
+   wherever it is mounted, so the launcher host renders it like a shelf. */
+.sh-body label,
+.when-builder label {
   display: block;
   font-family: var(--font-ui);
   font-size: 10px;
@@ -406,7 +405,8 @@
   color: var(--fg-dim);
   margin: 14px 0 5px;
 }
-.sh-body label:first-child {
+.sh-body label:first-child,
+.when-builder label:first-child {
   margin-top: 0;
 }
 /* The console's label.toggle-switch (style.css) ties with .sh-body label at
@@ -423,22 +423,38 @@
   font-weight: 500;
   color: var(--fg);
 }
+/* Monospace field: the input cadence below sets font from --field-font so
+   the class wins without a specificity contest against `font: inherit`. */
 .sh-mono {
+  --field-font: var(--font-mono);
   font-family: var(--font-mono);
 }
+/* Undimmed on purpose: the hint reads fg-dim at 10px, and any opacity below
+   1 compounds it under 4.5:1 on the dark shelf ground (0.8 measured 4.00:1;
+   undimmed 5.47:1). Case and letter-spacing already set it apart from the
+   label. */
 .label-hint {
   font-weight: 400;
   text-transform: none;
   letter-spacing: 0;
-  /* 0.65 over fg-dim compounded below 4.5:1 at 10px on dark */
-  opacity: 0.8;
 }
-[data-theme="light"] .label-hint {
-  opacity: 1;
+/* A hint that is its own block — an explanatory <p>, an aria-describedby
+   span — sits in the body flow and would inherit the 14px body cadence
+   instead of the 10px fg-dim label cadence an inline hint gets from
+   `.sh-body label`; without the old opacity it out-ranked the labels it
+   explained. Size and colour, not opacity, so the contrast stays measurable
+   (fg-dim on the dark shelf ground is 5.47:1). */
+.label-hint.hint-block {
+  display: block;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--fg-dim);
 }
 .sh-body input:not([type="checkbox"]):not([type="radio"]),
 .sh-body select,
-.sh-body textarea {
+.sh-body textarea,
+.when-builder input:not([type="checkbox"]):not([type="radio"]),
+.when-builder select {
   width: 100%;
   padding: 9px 12px;
   background: var(--bg);
@@ -446,21 +462,29 @@
   border-radius: var(--r-sm);
   color: var(--fg);
   font: inherit;
+  font-family: var(--field-font, inherit);
   font-size: 13px;
   transition:
     border-color 0.15s,
     box-shadow 0.15s;
 }
+/* Focus rings stay on the system --accent in every host on purpose: a focus
+   ring is a system-wide affordance, not host chrome (the launcher's builder
+   retints its pressed states through --hatch-accent, not its rings). */
 .sh-body input:focus-visible,
 .sh-body select:focus-visible,
-.sh-body textarea:focus-visible {
+.sh-body textarea:focus-visible,
+.when-builder input:focus-visible,
+.when-builder select:focus-visible {
   border-color: var(--accent);
   outline: none;
   box-shadow: 0 0 0 3px var(--accent-dim);
 }
 .sh-body input:disabled,
 .sh-body select:disabled,
-.sh-body textarea:disabled {
+.sh-body textarea:disabled,
+.when-builder input:disabled,
+.when-builder select:disabled {
   opacity: 0.55;
   cursor: not-allowed;
   background: var(--bg-highlight);
@@ -468,7 +492,8 @@
   color: var(--fg-dim);
 }
 .sh-body input::placeholder,
-.sh-body textarea::placeholder {
+.sh-body textarea::placeholder,
+.when-builder input::placeholder {
   color: var(--fg-dim);
   opacity: 0.6;
 }
@@ -476,7 +501,8 @@
   resize: vertical;
   min-height: 64px;
 }
-.sh-body select {
+.sh-body select,
+.when-builder select {
   appearance: none;
   -webkit-appearance: none;
   cursor: pointer;
@@ -704,9 +730,13 @@
    Smart-input primitives — "the system already knows"
    ========================================================================== */
 
-/* segmented mode picker (compiles to the raw field) */
+/* segmented mode picker (compiles to the raw field).  Wraps rather than
+   overflowing its track in a narrow pane.  Pressed / selected states below
+   follow the host's --hatch-accent (a shelf's kind colour, the launcher's
+   blue) and tint at 15% with a same-hue ring so they read in light too. */
 .seg {
   display: flex;
+  flex-wrap: wrap;
   background: var(--bg);
   border: 1px solid var(--border-strong);
   border-radius: var(--r-sm);
@@ -734,8 +764,14 @@
   color: var(--fg);
 }
 .seg button[aria-pressed="true"] {
-  background: var(--accent-dim);
-  color: var(--accent);
+  background: color-mix(
+    in srgb,
+    var(--hatch-accent, var(--accent)) 15%,
+    transparent
+  );
+  color: var(--hatch-accent, var(--accent));
+  box-shadow: inset 0 0 0 1px
+    color-mix(in srgb, var(--hatch-accent, var(--accent)) 45%, transparent);
   font-weight: 600;
 }
 .seg button:focus-visible {
@@ -767,9 +803,13 @@
     color 0.12s;
 }
 .chips button[aria-pressed="true"] {
-  background: var(--accent-dim);
-  border-color: var(--accent);
-  color: var(--accent);
+  background: color-mix(
+    in srgb,
+    var(--hatch-accent, var(--accent)) 15%,
+    transparent
+  );
+  border-color: var(--hatch-accent, var(--accent));
+  color: var(--hatch-accent, var(--accent));
 }
 .chips button:focus-visible {
   outline: 2px solid var(--accent);
@@ -814,7 +854,7 @@
   flex: 1;
   text-align: right;
   font-size: 11.5px;
-  color: var(--accent);
+  color: var(--hatch-accent, var(--accent));
   font-weight: 600;
 }
 .readout-rows {
@@ -832,11 +872,16 @@
 .readout-row .rel {
   color: var(--ink-4);
 }
-.readout-rows .err {
+.readout-rows .err,
+.readout-rows .hint {
   color: var(--red);
   font-family: var(--font-ui);
   font-size: 11.5px;
   padding: 4px 0;
+}
+/* an untouched mode that still needs input — a prompt, not a failure */
+.readout-rows .hint {
+  color: var(--fg-dim);
 }
 [data-theme="light"] .readout-label,
 [data-theme="light"] .readout-row .rel {
@@ -870,6 +915,39 @@
   grid-template-columns: 1fr 1fr;
   gap: 6px 14px;
   margin-top: 8px;
+}
+/* Narrow pane: two-up form rows collapse to one column. Declared AFTER the
+   base .field-pair rule on purpose — a container query adds no specificity,
+   so an earlier declaration loses to the base rule and the collapse never
+   happens (it sat above the base rules as dead code until 2026-09). The
+   capability tiles stay two-up: a 6px LED plus a short label fits a 436px
+   body, and one-up would stack thirteen tiles into a long scroll. */
+@container pane (max-width: 700px) {
+  .field-pair {
+    grid-template-columns: 1fr;
+  }
+  /* One column makes every cell a form row of its own, so its label needs
+     the shelf's 14px cadence back — `.sh-body label:first-child` suppresses
+     it for the two-up layout, where the columns must align at the row top.
+     Without this a toggle cell and the next label touch at 0px. */
+  .sh-body .field-pair label:first-child {
+    margin-top: 14px;
+  }
+  /* Three flex items in a narrow body each wrap internally, shredding the
+     provenance sentence into ragged columns and breaking the mono model id
+     mid-token; one text flow wraps as prose instead. */
+  .autofill {
+    display: block;
+  }
+  .autofill::before {
+    margin-right: 6px;
+  }
+  .autofill .src {
+    margin-left: 4px;
+  }
+  .autofill .mono {
+    white-space: nowrap;
+  }
 }
 .sh-body label.cap {
   /* The containing block for the visually-hidden abspos input below: without

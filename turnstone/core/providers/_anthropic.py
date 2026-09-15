@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 from turnstone.core.attachments import safe_attachment_label
 from turnstone.core.providers._protocol import (
     EFFORT_TEMPLATE_FALLBACK_PARAM,
+    ContextWindowExceededError,
     ModelCapabilities,
     ProviderRequestMetrics,
     StreamChunk,
@@ -25,6 +26,8 @@ from turnstone.core.providers._protocol import (
     finish_shim_due,
     merge_reasoning_template_kwargs,
     refuse_aborted_request,
+    refuse_credential_headers,
+    request_uses_native_tools,
     serialized_tool_chars,
     snap_reasoning_effort,
 )
@@ -78,6 +81,11 @@ _WEB_SEARCH_TOOL_TYPE = "web_search_20250305"
 
 # Tool search: server-side BM25 tool discovery for deferred tools
 _TOOL_SEARCH_TOOL_TYPE = "tool_search_tool_bm25"
+# Beta value that unlocks ``thinking.block_binding`` (see
+# ``ModelCapabilities.thinking_prefix_bound``).  Sent as an
+# ``anthropic-beta`` request header, comma-joined with any value a caller
+# already put there.
+_THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01"
 
 # extra_params keys consumed internally (``_reasoning_params``) — never
 # forwarded to the wire ``extra_body``.  Keeps real-Anthropic request
@@ -140,6 +148,35 @@ _ANTHROPIC_COMPAT_DEFAULT = ModelCapabilities(
 )
 
 _ANTHROPIC_CAPABILITIES: dict[str, ModelCapabilities] = {
+    # Fable 5.1: the fable-5 surface (below) plus three documented breaking
+    # changes, of which only the last reaches this lane:
+    #   * forced tool choice (``tool_choice`` any/tool) is a 400 -- this lane
+    #     never sends ``tool_choice`` at all, so unreachable.
+    #   * thinking blocks are bound to the producing model -- a block the
+    #     target model cannot read is dropped server-side, unbilled, before
+    #     the prompt is priced; replay stays verbatim, nothing to strip.
+    #   * thinking blocks are bound to the conversation prefix -- see
+    #     ``thinking_prefix_bound``; the row opts into drop_block.
+    # Same tokenizer, limits, effort ladder (default high) and pricing tier
+    # as fable-5.  ``display: "summarized"`` also returns the model's
+    # between-tool-call progress notes as thinking text.
+    "claude-fable-5-1": ModelCapabilities(
+        context_window=1000000,
+        max_output_tokens=128000,
+        token_param="max_tokens",
+        thinking_mode="adaptive",
+        supports_effort=True,
+        effort_levels=("low", "medium", "high", "xhigh", "max"),
+        supports_web_search=True,
+        supports_tool_search=True,
+        supports_vision=True,
+        supports_pdf=True,
+        supports_temperature=False,
+        thinking_display="summarized",
+        supports_reasoning_replay=True,
+        supports_mid_conversation_system=True,
+        thinking_prefix_bound=True,
+    ),
     # Fable 5: same wire surface as opus-4-8 (adaptive-only thinking, no
     # sampling params, prefill rejected) with one extra constraint — an
     # explicit thinking={"type": "disabled"} is a 400 on this model; thinking
@@ -483,6 +520,8 @@ class AnthropicProvider:
             thinking_dict: dict[str, Any] = {"type": "adaptive"}
             if caps.thinking_display:
                 thinking_dict["display"] = caps.thinking_display
+            if caps.thinking_prefix_bound:
+                thinking_dict["block_binding"] = {"prefix_mismatch_behavior": "drop_block"}
             thinking_params = {"thinking": thinking_dict}
             if caps.supports_temperature:
                 temperature = 1.0  # Required with thinking
@@ -500,11 +539,6 @@ class AnthropicProvider:
             # 90% input cost reduction on cache hits; 1.25x write on first turn.
             "cache_control": {"type": "ephemeral"},
         }
-        # None temperature is never written — the request omits the field so
-        # the server default applies (house rule: no code pins).  The
-        # thinking branches above still force 1.0 where the API requires it.
-        if caps.supports_temperature and temperature is not None:
-            kwargs["temperature"] = temperature
         if system_prompt:
             kwargs["system"] = system_prompt
         if tools:
@@ -523,12 +557,33 @@ class AnthropicProvider:
             if effort:
                 kwargs["output_config"] = {"effort": effort}
 
-        # Operator server_compat extra_body overrides (e.g. chat_template_kwargs
-        # for anthropic-compatible local servers) ride the SDK's extra_body.
+        # ``extra_body`` is merged into the request JSON on top of the typed
+        # kwargs (SDK 1.x: an ``extra_body`` key replaces a typed one of the
+        # same name).  Two sources share it:
+        #
+        # * Temperature.  SDK 1.x removed the sampling kwargs from the
+        #   Messages signatures (a typed ``temperature=`` is a TypeError),
+        #   so the capability-gated value rides here with the same
+        #   semantics as before: None is never written — the request omits
+        #   the field so the server default applies (house rule: no code
+        #   pins) — and the thinking branches above still force 1.0 where
+        #   the API requires it.
+        # * Operator server_compat overrides (e.g. chat_template_kwargs for
+        #   anthropic-compatible local servers).  Applied last, so an
+        #   operator pin of ``temperature`` beats the resolved knob — the
+        #   precedence the OpenAI lanes already give a server_compat pin.
+        extra_body: dict[str, Any] = {}
+        if caps.supports_temperature and temperature is not None:
+            extra_body["temperature"] = temperature
         if extra_params:
-            wire_extra = {k: v for k, v in extra_params.items() if k not in _INTERNAL_EXTRA_PARAMS}
-            if wire_extra:
-                kwargs["extra_body"] = wire_extra
+            extra_body.update(
+                (k, v) for k, v in extra_params.items() if k not in _INTERNAL_EXTRA_PARAMS
+            )
+        if extra_body:
+            kwargs["extra_body"] = extra_body
+
+        if "block_binding" in thinking_params.get("thinking", {}):
+            kwargs["extra_headers"] = {"anthropic-beta": _THINKING_BINDING_BETA}
 
         return kwargs
 
@@ -942,13 +997,21 @@ class AnthropicProvider:
             deferred_names,
         )
         if extra_headers:
-            kwargs["extra_headers"] = extra_headers
+            refuse_credential_headers(extra_headers)
+            kwargs["extra_headers"] = _merge_extra_headers(
+                kwargs.get("extra_headers"), extra_headers
+            )
 
         refuse_aborted_request(cancel_ref)
         if request_metrics_ref is not None:
             request_metrics_ref.append(
                 ProviderRequestMetrics(
-                    serialized_tool_chars=serialized_tool_chars(kwargs.get("tools"))
+                    serialized_tool_chars=serialized_tool_chars(kwargs.get("tools")),
+                    native_tools_enabled=request_uses_native_tools(
+                        # Anthropic client tools may omit type or use "custom".
+                        kwargs,
+                        client_tool_types=(None, "custom"),
+                    ),
                 )
             )
 
@@ -1001,6 +1064,7 @@ class AnthropicProvider:
         saw_text_block = False
         emitted_finish = False
         delivered_output = False
+        window_exceeded = False
 
         def _attach_terminal_blocks(chunk: StreamChunk) -> None:
             # Every terminal path (message_delta stop_reason, message_stop
@@ -1179,30 +1243,46 @@ class AnthropicProvider:
                     )
                 if hasattr(event.delta, "stop_reason") and event.delta.stop_reason:
                     raw_stop = event.delta.stop_reason
-                    sc.finish_reason = _normalize_finish_reason(raw_stop)
-                    if raw_stop == "refusal":
-                        # Normalization is lossy and this is the only site that
-                        # still holds the provider's own word: a safety-classifier
-                        # decline is indistinguishable from an ordinary content
-                        # filter once collapsed onto "content_filter".  Record it
-                        # here rather than plumb a raw field through StreamChunk
-                        # for a consumer that does not exist yet.  Gate on the RAW
-                        # value, not on (normalized != raw) — normalization
-                        # rewrites end_turn and tool_use too, so an inequality
-                        # test fires on every ordinary turn in every lane.
-                        # ``stop_details`` rides the same event and is populated
-                        # exactly when the stop reason is a refusal; its
-                        # ``category`` is the one distinction an operator acts
-                        # on.  ``getattr`` keeps this floor-safe on SDKs that
-                        # predate the field.
-                        details = getattr(event.delta, "stop_details", None)
-                        log.info(
-                            "anthropic.refusal: classifier declined the turn (category=%s)",
-                            getattr(details, "category", None),
-                        )
-                    emitted_finish = True
-                    # Emit all raw content blocks for multi-turn preservation
-                    _attach_terminal_blocks(sc)
+                    if raw_stop == "model_context_window_exceeded":
+                        # The request filled the model's context window: an
+                        # HTTP 200 whose content stops where the window ended.
+                        # Not a truncation a bigger max_tokens could fix — the
+                        # context window, not the output budget, is what ran
+                        # out — so it surfaces as the same overflow a 400
+                        # rejection produces and the compact-and-retry arms
+                        # recover the turn with a complete answer.  Normalizing
+                        # it onto a finish reason instead would let the drain
+                        # gate bless the cut-off text as a clean completion.
+                        # The chunk built above still carries this event's
+                        # usage, so the raise waits until the loop bottom has
+                        # yielded it: the failed attempt's spend is billed and
+                        # must reach accounting before the turn is retried.
+                        window_exceeded = True
+                    else:
+                        sc.finish_reason = _normalize_finish_reason(raw_stop)
+                        if raw_stop == "refusal":
+                            # Normalization is lossy and this is the only site that
+                            # still holds the provider's own word: a safety-classifier
+                            # decline is indistinguishable from an ordinary content
+                            # filter once collapsed onto "content_filter".  Record it
+                            # here rather than plumb a raw field through StreamChunk
+                            # for a consumer that does not exist yet.  Gate on the RAW
+                            # value, not on (normalized != raw) — normalization
+                            # rewrites end_turn and tool_use too, so an inequality
+                            # test fires on every ordinary turn in every lane.
+                            # ``stop_details`` rides the same event and is populated
+                            # exactly when the stop reason is a refusal; its
+                            # ``category`` is the one distinction an operator acts
+                            # on.  ``getattr`` keeps this floor-safe on SDKs that
+                            # predate the field.
+                            details = getattr(event.delta, "stop_details", None)
+                            log.info(
+                                "anthropic.refusal: classifier declined the turn (category=%s)",
+                                getattr(details, "category", None),
+                            )
+                        emitted_finish = True
+                        # Emit all raw content blocks for multi-turn preservation
+                        _attach_terminal_blocks(sc)
 
             elif event_type == "message_stop":
                 # Terminal marker: the message completed even if the compat
@@ -1240,6 +1320,11 @@ class AnthropicProvider:
 
             if has_content or sc.finish_reason or sc.usage or sc.info_delta:
                 yield sc
+            if window_exceeded:
+                raise ContextWindowExceededError(
+                    "model stopped: context window exceeded "
+                    "(stop_reason=model_context_window_exceeded)"
+                )
 
         # Terminal-signal-less lax-gateway tolerance, armed ONLY by the
         # operator-declared ``finish_reason_optional`` capability: a
@@ -1301,17 +1386,38 @@ class AnthropicProvider:
         return _join_reasoning_with_cap(parts)
 
 
+def _merge_extra_headers(wire: dict[str, str] | None, caller: dict[str, str]) -> dict[str, str]:
+    """Overlay caller headers on the wire-built ones.
+
+    Callers win on every header except ``anthropic-beta``, where both
+    sides carry independent beta values and the header is a comma-joined
+    list -- dropping either half would silently disable one feature.
+    """
+    merged = dict(wire or {})
+    for name, value in caller.items():
+        existing = next((k for k in merged if k.lower() == name.lower()), None)
+        if existing is not None and name.lower() == "anthropic-beta" and merged[existing]:
+            merged[existing] = f"{merged[existing]},{value}"
+            continue
+        if existing is not None:
+            del merged[existing]
+        merged[name] = value
+    return merged
+
+
 def _normalize_finish_reason(reason: str) -> str:
-    """Normalize Anthropic stop reasons to OpenAI-compatible strings."""
+    """Normalize Anthropic stop reasons to OpenAI-compatible strings.
+
+    ``model_context_window_exceeded`` never reaches here: the ``message_delta``
+    handler raises ``ContextWindowExceededError`` before this call, because
+    normalizing it onto any finish reason would bless a cut-off turn (#1162).
+    """
     if reason == "end_turn":
         return "stop"
     if reason == "tool_use":
         return "tool_calls"
     if reason == "max_tokens":
         return "length"
-    if reason == "pause_turn":
-        # Server-side tool (web search) paused a long turn; treat as stop
-        return "stop"
     if reason == "refusal":
         # A safety classifier declined the request.  This arrives as a
         # SUCCESSFUL HTTP 200 with content empty (declined before any

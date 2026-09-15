@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 import threading
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -32,6 +32,7 @@ from turnstone.console.server import (
     _refresh_coord_registry,
     admin_create_model_definition,
     admin_delete_model_definition,
+    admin_detect_model,
     admin_list_model_definitions,
     admin_model_auth_constraints,
     admin_model_reload,
@@ -45,7 +46,10 @@ from turnstone.core.model_registry import (
     ModelConfig,
     ModelRegistry,
 )
-from turnstone.core.storage._sqlite import SQLiteBackend
+from turnstone.core.oauth.context import OAuthContext, oauth_context
+
+if TYPE_CHECKING:
+    from turnstone.core.storage._sqlite import SQLiteBackend
 
 
 def _bootstrap_app(**overrides: Any) -> Any:
@@ -106,8 +110,8 @@ def test_console_lifespan_shuts_coord_registry_after_adapter() -> None:
 
 
 @pytest.fixture
-def storage(tmp_path: Any) -> SQLiteBackend:
-    return SQLiteBackend(str(tmp_path / "models.db"))
+def storage(tmp_path: Any, sqlite_backend_factory) -> SQLiteBackend:
+    return sqlite_backend_factory(str(tmp_path / "models.db"))
 
 
 def _seed_model_def(
@@ -981,6 +985,11 @@ def _make_client(
                 methods=["POST"],
             ),
             Route(
+                "/v1/api/admin/model-definitions/detect",
+                admin_detect_model,
+                methods=["POST"],
+            ),
+            Route(
                 "/v1/api/admin/model-definitions/reload",
                 admin_model_reload,
                 methods=["POST"],
@@ -1018,8 +1027,8 @@ def _make_client(
     )
     # A full OIDC posture: the model-auth helpers read enabled,
     # discovery_retryable and obo_grant_profile, not just one field.
-    app.state.oidc_config = make_oidc_config()
-    app.state.mcp_token_store = MagicMock()
+    oauth_context(app.state).oidc_config = make_oidc_config()
+    oauth_context(app.state).token_store = MagicMock()
     client = TestClient(app)
     client.headers.update({"X-Test-User": "admin", "X-Test-Perms": perms})
     return client
@@ -1116,7 +1125,7 @@ def test_auth_constraints_profile_empty_when_oidc_unconfigured(
     client = _make_client(
         storage, _make_registry(alias="local", model="m"), perms="admin.models,admin.mcp"
     )
-    client.app.state.oidc_config = make_oidc_config(enabled=False)
+    oauth_context(client.app.state).oidc_config = make_oidc_config(enabled=False)
 
     resp = client.get("/v1/api/admin/model-definitions/auth-constraints")
 
@@ -1134,7 +1143,7 @@ def test_auth_constraints_profile_survives_transient_discovery_outage(
     client = _make_client(
         storage, _make_registry(alias="local", model="m"), perms="admin.models,admin.mcp"
     )
-    client.app.state.oidc_config = make_oidc_config(
+    oauth_context(client.app.state).oidc_config = make_oidc_config(
         enabled=False, discovery_retryable=True, token_endpoint=""
     )
 
@@ -1153,8 +1162,8 @@ def test_no_oidc_deployment_still_serves_and_writes_static_models(
     """
     _seed_model_def(storage, definition_id="m1", alias="local", model="m")
     client = _make_client(storage, _make_registry(alias="local", model="m"))
-    delattr(client.app.state, "oidc_config")
-    delattr(client.app.state, "mcp_token_store")
+    delattr(oauth_context(client.app.state), "oidc_config")
+    delattr(oauth_context(client.app.state), "token_store")
 
     listing = client.get("/v1/api/admin/model-definitions")
     assert listing.status_code == 200, listing.text
@@ -1201,7 +1210,7 @@ def test_entra_obo_allowed_without_user_credential_capture(
     client = _make_client(
         storage, _make_registry(alias="local", model="m"), perms="admin.models,admin.mcp"
     )
-    client.app.state.oidc_config = make_oidc_config(capture_user_credential=False)
+    oauth_context(client.app.state).oidc_config = make_oidc_config(capture_user_credential=False)
     _stub_console_mcp(monkeypatch)
 
     resp = _dynamic_create(client)
@@ -1219,7 +1228,7 @@ def test_entra_app_allowed_before_oidc_discovery(
     client = _make_client(
         storage, _make_registry(alias="local", model="m"), perms="admin.models,admin.mcp"
     )
-    client.app.state.oidc_config = make_oidc_config(token_endpoint="")
+    oauth_context(client.app.state).oidc_config = make_oidc_config(token_endpoint="")
     _stub_console_mcp(monkeypatch)
 
     resp = _dynamic_create(client, alias="app-alias", auth_mode="entra_app")
@@ -1238,7 +1247,7 @@ def test_dynamic_write_rejected_without_token_encryption_key(
     client = _make_client(
         storage, _make_registry(alias="local", model="m"), perms="admin.models,admin.mcp"
     )
-    client.app.state.mcp_token_store = None
+    oauth_context(client.app.state).token_store = None
 
     resp = _dynamic_create(client)
 
@@ -1266,7 +1275,7 @@ def test_base_url_edit_allowed_despite_typod_profile(
     client = _make_client(
         storage, _make_registry(alias="local", model="m"), perms="admin.models,admin.mcp"
     )
-    client.app.state.oidc_config = make_oidc_config(obo_grant_profile="entrra")
+    oauth_context(client.app.state).oidc_config = make_oidc_config(obo_grant_profile="entrra")
     _stub_console_mcp(monkeypatch)
 
     resp = client.put(
@@ -1297,7 +1306,7 @@ def test_base_url_edit_allowed_on_entra_app_after_profile_flip(
     client = _make_client(
         storage, _make_registry(alias="local", model="m"), perms="admin.models,admin.mcp"
     )
-    client.app.state.oidc_config = make_oidc_config(obo_grant_profile="rfc8693")
+    oauth_context(client.app.state).oidc_config = make_oidc_config(obo_grant_profile="rfc8693")
     _stub_console_mcp(monkeypatch)
 
     resp = client.put(
@@ -1341,8 +1350,8 @@ def test_model_crud_does_not_revive_keyless_coordinator(
             config_store=MagicMock(),
             collector=MagicMock(),
             console_metrics=MagicMock(),
-            mcp_token_store=None,
             coord_registry_error="dynamic model auth ... key missing (from boot)",
+            oauth_context=OAuthContext(token_store=None),
         )
     )
 
@@ -1360,7 +1369,7 @@ def test_dynamic_write_rejected_when_oidc_unconfigured(
     client = _make_client(
         storage, _make_registry(alias="local", model="m"), perms="admin.models,admin.mcp"
     )
-    client.app.state.oidc_config = make_oidc_config(
+    oauth_context(client.app.state).oidc_config = make_oidc_config(
         enabled=False, capture_user_credential=False, token_endpoint=""
     )
 
@@ -1381,7 +1390,7 @@ def test_dynamic_write_accepted_during_transient_discovery_outage(
     client = _make_client(
         storage, _make_registry(alias="local", model="m"), perms="admin.models,admin.mcp"
     )
-    client.app.state.oidc_config = make_oidc_config(
+    oauth_context(client.app.state).oidc_config = make_oidc_config(
         enabled=False, discovery_retryable=True, token_endpoint=""
     )
     _stub_console_mcp(monkeypatch)
@@ -1410,7 +1419,7 @@ def test_base_url_edit_skips_posture_on_unchanged_pair(
     client = _make_client(
         storage, _make_registry(alias="local", model="m"), perms="admin.models,admin.mcp"
     )
-    client.app.state.mcp_token_store = None
+    oauth_context(client.app.state).token_store = None
     _stub_console_mcp(monkeypatch)
 
     resp = client.put(
@@ -1482,7 +1491,9 @@ def test_console_bootstrap_refuses_dynamic_auth_without_key(
         "_bootstrap_coord_subsystem",
         lambda *_a, **_k: bootstrapped.append(True),
     )
-    app = SimpleNamespace(state=SimpleNamespace(mcp_token_store=None, coord_registry_error=""))
+    app = SimpleNamespace(
+        state=SimpleNamespace(coord_registry_error="", oauth_context=OAuthContext(token_store=None))
+    )
 
     with caplog.at_level("ERROR", logger="turnstone.console.server"):
         server_module._load_and_bootstrap_coord_subsystem(app, storage, MagicMock())
@@ -1514,7 +1525,9 @@ def test_console_bootstrap_proceeds_with_key_present(
         lambda *_a, **_k: bootstrapped.append(True),
     )
     app = SimpleNamespace(
-        state=SimpleNamespace(mcp_token_store=MagicMock(), coord_registry_error="")
+        state=SimpleNamespace(
+            coord_registry_error="", oauth_context=OAuthContext(token_store=MagicMock())
+        )
     )
 
     server_module._load_and_bootstrap_coord_subsystem(app, storage, MagicMock())
@@ -1533,7 +1546,7 @@ def test_unknown_grant_profile_echoed_in_rejection(
     client = _make_client(
         storage, _make_registry(alias="local", model="m"), perms="admin.models,admin.mcp"
     )
-    client.app.state.oidc_config = make_oidc_config(obo_grant_profile="entrra")
+    oauth_context(client.app.state).oidc_config = make_oidc_config(obo_grant_profile="entrra")
 
     resp = _dynamic_create(client)
 
@@ -1664,7 +1677,7 @@ def test_entra_app_create_rejects_non_entra_profile(
     client = _make_client(
         storage, _make_registry(alias="local", model="m"), perms="admin.models,admin.mcp"
     )
-    client.app.state.oidc_config = make_oidc_config(obo_grant_profile="rfc8693")
+    oauth_context(client.app.state).oidc_config = make_oidc_config(obo_grant_profile="rfc8693")
 
     resp = _dynamic_create(client, alias="gateway", auth_mode="entra_app")
 
@@ -1684,7 +1697,7 @@ def test_entra_obo_create_rejects_rfc8693_profile(
     client = _make_client(
         storage, _make_registry(alias="local", model="m"), perms="admin.models,admin.mcp"
     )
-    client.app.state.oidc_config = make_oidc_config(obo_grant_profile="rfc8693")
+    oauth_context(client.app.state).oidc_config = make_oidc_config(obo_grant_profile="rfc8693")
 
     resp = _dynamic_create(client, alias="gateway")
 
@@ -1743,7 +1756,7 @@ def test_rfc8693_obo_create_stores_scopes_on_matching_profile(
     client = _make_client(
         storage, _make_registry(alias="local", model="m"), perms="admin.models,admin.mcp"
     )
-    client.app.state.oidc_config = make_oidc_config(obo_grant_profile="rfc8693")
+    oauth_context(client.app.state).oidc_config = make_oidc_config(obo_grant_profile="rfc8693")
     _stub_console_mcp(monkeypatch)
 
     resp = _dynamic_create(
@@ -1777,7 +1790,7 @@ def test_base_url_edit_allowed_on_legacy_entra_obo_rfc8693_row(
     client = _make_client(
         storage, _make_registry(alias="local", model="m"), perms="admin.models,admin.mcp"
     )
-    client.app.state.oidc_config = make_oidc_config(obo_grant_profile="rfc8693")
+    oauth_context(client.app.state).oidc_config = make_oidc_config(obo_grant_profile="rfc8693")
     _stub_console_mcp(monkeypatch)
 
     resp = client.put(
@@ -1835,7 +1848,7 @@ def test_create_rejects_over_length_scopes(storage: SQLiteBackend) -> None:
     client = _make_client(
         storage, _make_registry(alias="local", model="m"), perms="admin.models,admin.mcp"
     )
-    client.app.state.oidc_config = make_oidc_config(obo_grant_profile="rfc8693")
+    oauth_context(client.app.state).oidc_config = make_oidc_config(obo_grant_profile="rfc8693")
 
     resp = _dynamic_create(client, alias="gateway", auth_mode="rfc8693_obo", obo_scopes="s" * 2100)
 
@@ -1862,7 +1875,7 @@ def test_update_rejects_over_length_scopes(storage: SQLiteBackend) -> None:
     client = _make_client(
         storage, _make_registry(alias="local", model="m"), perms="admin.models,admin.mcp"
     )
-    client.app.state.oidc_config = make_oidc_config(obo_grant_profile="rfc8693")
+    oauth_context(client.app.state).oidc_config = make_oidc_config(obo_grant_profile="rfc8693")
 
     resp = client.put(
         "/v1/api/admin/model-definitions/m1",
@@ -1964,7 +1977,7 @@ def test_over_length_paste_that_cleans_under_cap_is_accepted(
     client = _make_client(
         storage, _make_registry(alias="local", model="m"), perms="admin.models,admin.mcp"
     )
-    client.app.state.oidc_config = make_oidc_config(obo_grant_profile="rfc8693")
+    oauth_context(client.app.state).oidc_config = make_oidc_config(obo_grant_profile="rfc8693")
     _stub_console_mcp(monkeypatch)
 
     resp = _dynamic_create(client, alias="gateway", auth_mode="rfc8693_obo", obo_scopes=raw)
@@ -1984,7 +1997,7 @@ def test_over_cap_residue_capped_rewrite_is_auth_gated(
     UNCAPPED sanitize, so over-cap residue never compares equal to any
     storable submission.
     """
-    from turnstone.core.mcp_oauth import model_obo_cache_server
+    from turnstone.core.model_oauth import model_obo_cache_server
 
     residue = "s" * 2100
     capped = "s" * 2048
@@ -2013,17 +2026,17 @@ def test_over_cap_residue_capped_rewrite_is_auth_gated(
     gated = _make_client(
         storage, _make_registry(alias="local", model="m"), perms="admin.models,admin.mcp"
     )
-    gated.app.state.oidc_config = make_oidc_config(obo_grant_profile="rfc8693")
+    oauth_context(gated.app.state).oidc_config = make_oidc_config(obo_grant_profile="rfc8693")
 
     resp = gated.put("/v1/api/admin/model-definitions/m1", json={"obo_scopes": capped})
 
     assert resp.status_code == 200, resp.text
     assert storage.get_model_definition("m1")["obo_scopes"] == capped
-    assert storage.get_mcp_user_token("alice", own_key) is None
+    assert storage.get_oauth_token("alice", own_key) is None
 
 
 def _seed_mint_cache_row(storage: SQLiteBackend, user: str, key: str) -> None:
-    storage.create_mcp_user_token(
+    storage.create_oauth_token(
         user,
         key,
         access_token_ct=b"ct",
@@ -2045,7 +2058,7 @@ def test_scopes_change_purges_the_alias_rows_never_a_siblings(
     definition is invisible to every other (the shared-key over-delete
     class is structurally closed).
     """
-    from turnstone.core.mcp_oauth import model_app_cache_server, model_obo_cache_server
+    from turnstone.core.model_oauth import model_app_cache_server, model_obo_cache_server
 
     _seed_model_def(
         storage,
@@ -2064,7 +2077,7 @@ def test_scopes_change_purges_the_alias_rows_never_a_siblings(
     client = _make_client(
         storage, _make_registry(alias="local", model="m"), perms="admin.models,admin.mcp"
     )
-    client.app.state.oidc_config = make_oidc_config(obo_grant_profile="rfc8693")
+    oauth_context(client.app.state).oidc_config = make_oidc_config(obo_grant_profile="rfc8693")
     _stub_console_mcp(monkeypatch)
 
     resp = client.put(
@@ -2073,9 +2086,9 @@ def test_scopes_change_purges_the_alias_rows_never_a_siblings(
     )
 
     assert resp.status_code == 200, resp.text
-    assert storage.get_mcp_user_token("alice", own_obo) is None
-    assert storage.get_mcp_user_token("alice", own_app) is None
-    assert storage.get_mcp_user_token("alice", sibling) is not None
+    assert storage.get_oauth_token("alice", own_obo) is None
+    assert storage.get_oauth_token("alice", own_app) is None
+    assert storage.get_oauth_token("alice", sibling) is not None
 
 
 def test_alias_rename_purges_the_old_alias_rows(
@@ -2086,7 +2099,7 @@ def test_alias_rename_purges_the_old_alias_rows(
     would ever read or overwrite them again — so the update purges them,
     exactly as the MCP update purges rows keyed on a renamed server name.
     """
-    from turnstone.core.mcp_oauth import model_obo_cache_server
+    from turnstone.core.model_oauth import model_obo_cache_server
 
     _seed_model_def(
         storage,
@@ -2102,13 +2115,13 @@ def test_alias_rename_purges_the_old_alias_rows(
     client = _make_client(
         storage, _make_registry(alias="local", model="m"), perms="admin.models,admin.mcp"
     )
-    client.app.state.oidc_config = make_oidc_config(obo_grant_profile="rfc8693")
+    oauth_context(client.app.state).oidc_config = make_oidc_config(obo_grant_profile="rfc8693")
     _stub_console_mcp(monkeypatch)
 
     resp = client.put("/v1/api/admin/model-definitions/m1", json={"alias": "renamed"})
 
     assert resp.status_code == 200, resp.text
-    assert storage.get_mcp_user_token("alice", old_key) is None
+    assert storage.get_oauth_token("alice", old_key) is None
 
 
 def test_delete_purges_mint_cache_rows(
@@ -2117,7 +2130,7 @@ def test_delete_purges_mint_cache_rows(
     """Deleting a definition purges its identity-keyed mint-cache rows —
     both prefixes — before the row goes away, like the MCP delete purges
     its server-name rows; a sibling definition's rows survive."""
-    from turnstone.core.mcp_oauth import model_app_cache_server, model_obo_cache_server
+    from turnstone.core.model_oauth import model_app_cache_server, model_obo_cache_server
 
     _seed_model_def(
         storage,
@@ -2138,9 +2151,9 @@ def test_delete_purges_mint_cache_rows(
     resp = client.delete("/v1/api/admin/model-definitions/m1")
 
     assert resp.status_code == 200, resp.text
-    assert storage.get_mcp_user_token("alice", own_obo) is None
-    assert storage.get_mcp_user_token("alice", own_app) is None
-    assert storage.get_mcp_user_token("alice", sibling) is not None
+    assert storage.get_oauth_token("alice", own_obo) is None
+    assert storage.get_oauth_token("alice", own_app) is None
+    assert storage.get_oauth_token("alice", sibling) is not None
 
 
 def test_purge_partial_failure_still_purges_the_other_prefix(
@@ -2152,25 +2165,25 @@ def test_purge_partial_failure_still_purges_the_other_prefix(
     delete (each prefix purges in its own best-effort arm).
     """
     from turnstone.console.server import _purge_model_mint_cache
-    from turnstone.core.mcp_oauth import model_app_cache_server, model_obo_cache_server
+    from turnstone.core.model_oauth import model_app_cache_server, model_obo_cache_server
 
     obo_key = model_obo_cache_server("local")
     app_key = model_app_cache_server("local")
     for key in (obo_key, app_key):
         _seed_mint_cache_row(storage, "alice", key)
-    real_delete = storage.delete_mcp_oauth_rows_by_server_name
+    real_delete = storage.delete_oauth_tokens_by_key
 
     def flaky(server_name: str) -> int:
         if server_name == obo_key:
             raise RuntimeError("transient storage error")
         return real_delete(server_name)
 
-    monkeypatch.setattr(storage, "delete_mcp_oauth_rows_by_server_name", flaky)
+    monkeypatch.setattr(storage, "delete_oauth_tokens_by_key", flaky)
 
     _purge_model_mint_cache(storage, "m1", "local")
 
-    assert storage.get_mcp_user_token("alice", obo_key) is not None
-    assert storage.get_mcp_user_token("alice", app_key) is None
+    assert storage.get_oauth_token("alice", obo_key) is not None
+    assert storage.get_oauth_token("alice", app_key) is None
 
 
 def test_mode_flip_away_keeps_unchanged_scopes_residue(
@@ -2228,7 +2241,7 @@ def test_create_normalizes_tab_separated_scopes(
     client = _make_client(
         storage, _make_registry(alias="local", model="m"), perms="admin.models,admin.mcp"
     )
-    client.app.state.oidc_config = make_oidc_config(obo_grant_profile="rfc8693")
+    oauth_context(client.app.state).oidc_config = make_oidc_config(obo_grant_profile="rfc8693")
     _stub_console_mcp(monkeypatch)
 
     resp = _dynamic_create(
@@ -2660,6 +2673,212 @@ def test_update_rejects_invalid_api_surface(storage: SQLiteBackend) -> None:
     assert "api_surface" in resp.json()["error"]
 
 
+_SCOPED_CAPS = {"server_compat": {"anthropic_workspace_id": "wrkspc_01ABC"}}
+
+
+def _create_anthropic_alias(client: TestClient, alias: str, caps: dict[str, object]) -> object:
+    return client.post(
+        "/v1/api/admin/model-definitions",
+        json={
+            "alias": alias,
+            "model": "claude-sonnet-4-6",
+            "provider": "anthropic",
+            "base_url": "",
+            "api_key": "sk-x",
+            "capabilities": caps,
+        },
+    )
+
+
+def test_create_accepts_an_anthropic_workspace_id(storage: SQLiteBackend) -> None:
+    """The Workspace ID field persists inside ``server_compat`` (an endpoint
+    property, like ``api_surface``) and loads into the registry's config."""
+    _seed_model_def(storage, definition_id="m1", alias="local", model="m")
+    registry = _make_registry(alias="local", model="m")
+    client = _make_client(storage, registry)
+
+    resp = _create_anthropic_alias(client, "scoped", _SCOPED_CAPS)
+    assert resp.status_code == 200, resp.text
+    row = storage.get_model_definition_by_alias("scoped")
+    assert json.loads(row["capabilities"]) == _SCOPED_CAPS
+    assert registry.get_config("scoped").server_compat == _SCOPED_CAPS["server_compat"]
+
+
+@pytest.mark.parametrize(
+    "bad", ["wrkspc 01", "wrkspc\t01", "x" * 129, "wrkspc_\u00e9", 42], ids=repr
+)
+def test_create_rejects_an_unsendable_workspace_id(storage: SQLiteBackend, bad: object) -> None:
+    """The value becomes an HTTP header: whitespace, control characters,
+    non-ASCII, over-length and non-strings are refused at write time instead
+    of failing every later request."""
+    _seed_model_def(storage, definition_id="m1", alias="local", model="m")
+    registry = _make_registry(alias="local", model="m")
+    client = _make_client(storage, registry)
+
+    resp = _create_anthropic_alias(
+        client, "scoped", {"server_compat": {"anthropic_workspace_id": bad}}
+    )
+    assert resp.status_code == 400, resp.text
+    assert "anthropic_workspace_id" in resp.json()["error"]
+    assert not registry.has_alias("scoped")
+
+
+def test_create_refuses_a_workspace_id_off_the_anthropic_protocol(storage: SQLiteBackend) -> None:
+    """The console hides the field for other providers, so a stored value there
+    could only arrive by direct API call and would be silently inert."""
+    _seed_model_def(storage, definition_id="m1", alias="local", model="m")
+    registry = _make_registry(alias="local", model="m")
+    client = _make_client(storage, registry)
+
+    resp = client.post(
+        "/v1/api/admin/model-definitions",
+        json={
+            "alias": "scoped",
+            "model": "x",
+            "provider": "openai-compatible",
+            "base_url": "http://localhost:9000/v1",
+            "api_key": "sk-x",
+            "capabilities": _SCOPED_CAPS,
+        },
+    )
+    assert resp.status_code == 400, resp.text
+    assert "openai-compatible" in resp.json()["error"]
+    assert not registry.has_alias("scoped")
+
+
+def test_update_gates_the_workspace_id_on_the_effective_provider(storage: SQLiteBackend) -> None:
+    """PUT validates against the provider the row will have after the update,
+    so a scope cannot ride a provider switch away from the Anthropic protocol."""
+    _seed_model_def(storage, definition_id="m1", alias="local", model="m")
+    registry = _make_registry(alias="local", model="m")
+    client = _make_client(storage, registry)
+    assert _create_anthropic_alias(client, "scoped", {}).status_code == 200
+    definition_id = storage.get_model_definition_by_alias("scoped")["definition_id"]
+
+    ok = client.put(
+        f"/v1/api/admin/model-definitions/{definition_id}", json={"capabilities": _SCOPED_CAPS}
+    )
+    assert ok.status_code == 200, ok.text
+    stored = json.loads(storage.get_model_definition_by_alias("scoped")["capabilities"])
+    assert stored == _SCOPED_CAPS
+
+    bad_value = client.put(
+        f"/v1/api/admin/model-definitions/{definition_id}",
+        json={"capabilities": {"server_compat": {"anthropic_workspace_id": "no spaces"}}},
+    )
+    assert bad_value.status_code == 400, bad_value.text
+
+    switched = client.put(
+        f"/v1/api/admin/model-definitions/{definition_id}",
+        json={
+            "provider": "openai-compatible",
+            "base_url": "http://localhost:9000/v1",
+            "capabilities": _SCOPED_CAPS,
+        },
+    )
+    assert switched.status_code == 400, switched.text
+    assert "openai-compatible" in switched.json()["error"]
+
+    # A provider-only switch leaves the stored capabilities in place, so the
+    # stored scope is re-validated against the new provider and the switch is
+    # refused until the operator clears it — never a 200 that strands a value
+    # the next save would reject.
+    provider_only = client.put(
+        f"/v1/api/admin/model-definitions/{definition_id}",
+        json={"provider": "openai-compatible", "base_url": "http://localhost:9000/v1"},
+    )
+    assert provider_only.status_code == 400, provider_only.text
+    assert "clear it before switching the provider" in provider_only.json()["error"]
+    assert storage.get_model_definition_by_alias("scoped")["provider"] == "anthropic"
+
+    cleared = client.put(
+        f"/v1/api/admin/model-definitions/{definition_id}",
+        json={
+            "provider": "openai-compatible",
+            "base_url": "http://localhost:9000/v1",
+            "capabilities": {"server_compat": {}},
+        },
+    )
+    assert cleared.status_code == 200, cleared.text
+    assert storage.get_model_definition_by_alias("scoped")["provider"] == "openai-compatible"
+
+
+def test_detect_forwards_the_workspace_id_to_the_probe(
+    storage: SQLiteBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Detect lists /v1/models with the operator's key, so an organization-level
+    key needs its workspace on the probe as well; an unsendable value is
+    refused before any probe runs."""
+    _seed_model_def(storage, definition_id="m1", alias="seed", model="m")
+    client = _make_client(storage, _make_registry(alias="seed", model="m"))
+    seen: dict[str, object] = {}
+
+    def fake_probe(*args: object, **kwargs: object) -> dict[str, object]:
+        seen.update(kwargs)
+        return {"reachable": True, "model_found": True, "context_window": 200000}
+
+    monkeypatch.setattr("turnstone.core.model_registry.probe_model_endpoint", fake_probe)
+
+    resp = client.post(
+        "/v1/api/admin/model-definitions/detect",
+        json={"provider": "anthropic", "api_key": "k", "anthropic_workspace_id": "wrkspc_01ABC"},
+    )
+    assert resp.status_code == 200, resp.text
+    assert seen["workspace_id"] == "wrkspc_01ABC"
+
+    seen.clear()
+    resp = client.post(
+        "/v1/api/admin/model-definitions/detect",
+        json={"provider": "anthropic", "api_key": "k", "anthropic_workspace_id": "no spaces"},
+    )
+    assert resp.status_code == 400, resp.text
+    assert seen == {}
+
+    # The provider gate the create/update paths enforce applies to the probe.
+    resp = client.post(
+        "/v1/api/admin/model-definitions/detect",
+        json={
+            "provider": "openai-compatible",
+            "base_url": "http://vllm.example:8000/v1",
+            "anthropic_workspace_id": "wrkspc_01ABC",
+        },
+    )
+    assert resp.status_code == 400, resp.text
+    assert "openai-compatible" in resp.json()["error"]
+    assert seen == {}
+
+    # Probing by definition_id with the masked key reuses the stored scope
+    # along with the stored key.
+    assert _create_anthropic_alias(client, "scoped", _SCOPED_CAPS).status_code == 200
+    definition_id = storage.get_model_definition_by_alias("scoped")["definition_id"]
+    resp = client.post(
+        "/v1/api/admin/model-definitions/detect",
+        json={"provider": "anthropic", "api_key": "***", "definition_id": definition_id},
+    )
+    assert resp.status_code == 200, resp.text
+    assert seen["workspace_id"] == "wrkspc_01ABC"
+
+    # A cleared field is sent as "" and must probe unscoped — the fallback is
+    # keyed on the key being absent, never on the value being empty.
+    resp = client.post(
+        "/v1/api/admin/model-definitions/detect",
+        json={
+            "provider": "anthropic",
+            "api_key": "***",
+            "definition_id": definition_id,
+            "anthropic_workspace_id": "",
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    assert seen["workspace_id"] == ""
+
+    # The published request contract carries the field the handler reads.
+    from turnstone.api.console_schemas import DetectModelRequest
+
+    parsed = DetectModelRequest(anthropic_workspace_id="wrkspc_01ABC")
+    assert parsed.anthropic_workspace_id == "wrkspc_01ABC"
+
+
 def test_delete_endpoint_refreshes_registry(storage: SQLiteBackend) -> None:
     """DELETE drops the alias from the in-process registry too — a
     coord session that tried to resolve the deleted alias would
@@ -2807,7 +3026,7 @@ def test_keyless_reenable_of_dynamic_row_returns_503(
     client = _make_client(
         storage, _make_registry(alias="gw", model="m"), perms="admin.models,admin.mcp"
     )
-    client.app.state.mcp_token_store = None
+    oauth_context(client.app.state).token_store = None
 
     resp = client.put("/v1/api/admin/model-definitions/m1", json={"enabled": True})
 
@@ -2837,7 +3056,7 @@ def test_legacy_cross_profile_row_reenables_unchanged(
     client = _make_client(
         storage, _make_registry(alias="gw", model="m"), perms="admin.models,admin.mcp"
     )
-    client.app.state.oidc_config = make_oidc_config(obo_grant_profile="rfc8693")
+    oauth_context(client.app.state).oidc_config = make_oidc_config(obo_grant_profile="rfc8693")
     _stub_console_mcp(monkeypatch)
 
     off = client.put("/v1/api/admin/model-definitions/m1", json={"enabled": False})
@@ -2862,7 +3081,7 @@ def test_keyless_pure_disable_still_succeeds(storage: SQLiteBackend) -> None:
         obo_audience="api://approved",
     )
     client = _make_client(storage, _make_registry(alias="gw", model="m"))
-    client.app.state.mcp_token_store = None
+    oauth_context(client.app.state).token_store = None
 
     resp = client.put("/v1/api/admin/model-definitions/m1", json={"enabled": False})
 
@@ -3527,7 +3746,7 @@ def test_write_response_carries_registry_warning_on_keyless_refusal(
     client = _make_client(
         storage, _make_registry(alias="local", model="m"), perms="admin.models,admin.mcp"
     )
-    client.app.state.mcp_token_store = None
+    oauth_context(client.app.state).token_store = None
 
     resp = client.put(
         "/v1/api/admin/model-definitions/m2",
@@ -3576,7 +3795,7 @@ def test_delete_response_carries_registry_warning_on_keyless_refusal(
     _seed_model_def(storage, definition_id="m3", alias="victim", model="v")
     registry = _make_registry(alias="local", model="m", extras={"victim": "v"})
     client = _make_client(storage, registry)
-    client.app.state.mcp_token_store = None
+    oauth_context(client.app.state).token_store = None
 
     resp = client.delete("/v1/api/admin/model-definitions/m3")
 
@@ -3614,7 +3833,7 @@ def test_reload_response_carries_registry_warning_on_keyless_refusal(
     monkeypatch.setattr("turnstone.console.server._notify_nodes_model_reload", _noop_notify)
     registry = _make_registry(alias="local", model="m")
     client = _make_client(storage, registry)
-    client.app.state.mcp_token_store = None
+    oauth_context(client.app.state).token_store = None
 
     resp = client.post("/v1/api/admin/model-definitions/reload")
 
@@ -3776,8 +3995,8 @@ def test_refresh_does_not_swap_dynamic_alias_into_keyless_console(
     registry = _make_registry(alias="local", model="m")
     app_state = SimpleNamespace(
         coord_registry=registry,
-        mcp_token_store=None,
         coord_registry_error="",
+        oauth_context=OAuthContext(token_store=None),
     )
 
     with caplog.at_level("ERROR", logger="turnstone.console.server"):
@@ -3807,8 +4026,8 @@ def test_refresh_swaps_dynamic_alias_with_key_present(
     registry = _make_registry(alias="local", model="m")
     app_state = SimpleNamespace(
         coord_registry=registry,
-        mcp_token_store=MagicMock(),
         coord_registry_error="",
+        oauth_context=OAuthContext(token_store=MagicMock()),
     )
 
     server_module._refresh_coord_registry(app_state, storage)
@@ -3816,6 +4035,106 @@ def test_refresh_swaps_dynamic_alias_with_key_present(
     assert registry.has_alias("gw")
     assert registry.has_dynamic_auth()
     assert app_state.coord_registry_error == ""
+
+
+@pytest.mark.parametrize("host", ["node", "console"])
+def test_hot_enable_model_auth_rebinds_sessions_and_preserves_runtime(
+    storage: SQLiteBackend, monkeypatch: pytest.MonkeyPatch, host: str
+) -> None:
+    """A static-only host can gain model auth without creating or replacing MCP."""
+    import asyncio
+
+    import httpx
+
+    from tests.conftest import make_mcp_token_cipher
+    from turnstone import server
+    from turnstone.core.model_oauth import get_model_token_client
+    from turnstone.core.oauth import http as oauth_http
+    from turnstone.core.personas import PersonaSnapshot
+    from turnstone.core.session import ChatSession
+    from turnstone.core.token_store.store import TokenStore
+
+    _seed_model_def(storage, definition_id="m1", alias="local", model="m")
+    registry = _make_registry(alias="local", model="m")
+    context = OAuthContext(
+        storage=storage,
+        token_store=TokenStore(storage, make_mcp_token_cipher()),
+        oidc_config=make_oidc_config(),
+    )
+    state = SimpleNamespace(
+        registry=registry,
+        coord_registry=registry,
+        coord_registry_error="",
+        oauth_context=context,
+        mcp_client=None,
+    )
+    model_client = get_model_token_client(state)
+    assert context.runtime is None
+    client, model, *_ = registry.resolve_binding("local")
+    session = ChatSession(
+        client,
+        model,
+        MagicMock(),
+        None,
+        None,
+        1024,
+        30,
+        registry=registry,
+        model_alias="local",
+        persona_snapshot=PersonaSnapshot("no-mcp", "Test", None, False, False),
+    )
+    sessions = SimpleNamespace(list_all=lambda: [SimpleNamespace(session=session)])
+    state.workstreams = state.coord_mgr = sessions
+    posts: list[asyncio.AbstractEventLoop] = []
+
+    def post(request: httpx.Request) -> httpx.Response:
+        posts.append(asyncio.get_running_loop())
+        return httpx.Response(200, json={"access_token": "hot-token", "expires_in": 3600})
+
+    monkeypatch.setattr(
+        oauth_http,
+        "json_http_client",
+        lambda: httpx.AsyncClient(transport=httpx.MockTransport(post)),
+    )
+    monkeypatch.setattr("turnstone.core.storage._registry.get_storage", lambda: storage)
+
+    def reload() -> None:
+        if host == "node":
+            response = server.internal_model_reload(
+                SimpleNamespace(app=SimpleNamespace(state=state))
+            )
+            assert response.status_code == 200
+        else:
+            _refresh_coord_registry(state, storage)
+            assert not state.coord_registry_error
+
+    try:
+        _seed_model_def(
+            storage,
+            definition_id="m2",
+            alias="gw",
+            model="m",
+            auth_mode="entra_app",
+            obo_audience="api://approved",
+        )
+        reload()
+        assert session._model_token_client is model_client
+        assert state.mcp_client is None and session._mcp_client is None
+        assert context.runtime is None  # reload does not itself start an OAuth loop
+        assert session._model_backend_auth_token("gw") == "hot-token"
+        runtime = context.runtime
+        assert runtime is not None and posts == [runtime._loop]
+        storage.update_model_definition("m2", model="updated-model")
+        reload()
+        assert context.runtime is runtime
+        assert session._model_token_client is model_client
+        assert session._model_backend_auth_token("gw") == "hot-token"
+        assert posts == [runtime._loop]  # alias cache survives the model-only edit
+    finally:
+        session.close()
+        registry.shutdown()
+        if context.runtime is not None:
+            context.runtime.shutdown()
 
 
 def test_refresh_clears_key_refusal_after_recovery(storage: SQLiteBackend) -> None:
@@ -3833,8 +4152,8 @@ def test_refresh_clears_key_refusal_after_recovery(storage: SQLiteBackend) -> No
     registry = _make_registry(alias="local", model="m")
     app_state = SimpleNamespace(
         coord_registry=registry,
-        mcp_token_store=None,
         coord_registry_error="",
+        oauth_context=OAuthContext(token_store=None),
     )
 
     server_module._refresh_coord_registry(app_state, storage)
@@ -3858,7 +4177,7 @@ def test_no_sso_posture_refusal_names_sso_not_profile(
     client = _make_client(
         storage, _make_registry(alias="local", model="m"), perms="admin.models,admin.mcp"
     )
-    client.app.state.oidc_config = None
+    oauth_context(client.app.state).oidc_config = None
 
     resp = _dynamic_create(client)
 
@@ -3987,3 +4306,154 @@ def test_every_mutable_column_probes_its_classification(
     )
     assert resp.status_code == 200, resp.text
     assert not storage.get_model_definition("probe-enabled-disarm")["enabled"]
+
+
+def test_create_without_context_window_stores_auto_detect(storage: SQLiteBackend) -> None:
+    """An API create that omits ``context_window`` must store the auto-detect
+    sentinel — a literal 32768 would be taken as an explicit choice and the
+    resolver would never look at the endpoint."""
+    _seed_model_def(storage, definition_id="m1", alias="seed", model="m")
+    client = _make_client(storage, _make_registry(alias="seed", model="m"))
+
+    resp = client.post(
+        "/v1/api/admin/model-definitions",
+        json={
+            "alias": "local",
+            "model": "qwen3-32b",
+            "provider": "openai-compatible",
+            "base_url": "http://vllm.example:8000/v1",
+        },
+    )
+
+    assert resp.status_code == 200, resp.text
+    rows = {r["alias"]: r for r in storage.list_model_definitions()}
+    assert rows["local"]["context_window"] == 0
+
+
+def test_create_refuses_local_provider_without_base_url(storage: SQLiteBackend) -> None:
+    """A local-server definition without a base_url is fully knowable as
+    broken at save time — refuse it here rather than on a user's first turn."""
+    _seed_model_def(storage, definition_id="m1", alias="seed", model="m")
+    client = _make_client(storage, _make_registry(alias="seed", model="m"))
+
+    resp = client.post(
+        "/v1/api/admin/model-definitions",
+        json={"alias": "local", "model": "qwen3-32b", "provider": "openai-compatible"},
+    )
+
+    assert resp.status_code == 400, resp.text
+    assert "base_url" in resp.json()["error"]
+    assert storage.get_model_definition_by_alias("local") is None
+
+
+def test_update_refuses_clearing_base_url_on_local_provider(storage: SQLiteBackend) -> None:
+    _seed_model_def(storage, definition_id="m1", alias="local", model="m")
+    client = _make_client(storage, _make_registry(alias="local", model="m"))
+
+    resp = client.put("/v1/api/admin/model-definitions/m1", json={"base_url": ""})
+
+    assert resp.status_code == 400, resp.text
+    assert "base_url" in resp.json()["error"]
+    assert storage.get_model_definition("m1")["base_url"] == "http://localhost:8000/v1"
+
+
+def test_update_unrelated_field_on_legacy_row_without_base_url(storage: SQLiteBackend) -> None:
+    """A row that predates the save-time check can still be disabled or
+    renamed; only a request that chooses the endpoint is refused for it."""
+    _seed_model_def(storage, definition_id="m1", alias="legacy", model="m", base_url="")
+    client = _make_client(storage, _make_registry(alias="legacy", model="m"))
+
+    resp = client.put("/v1/api/admin/model-definitions/m1", json={"enabled": False})
+
+    assert resp.status_code == 200, resp.text
+    assert storage.get_model_definition("m1")["enabled"] is False
+
+
+def test_update_refuses_blanking_local_host_stored_as_openai(storage: SQLiteBackend) -> None:
+    """provider "openai" with a non-OpenAI host is a local server the loader
+    reclassifies at load time; blanking the host would retarget the row to
+    the commercial API."""
+    storage.create_model_definition(
+        "m2",
+        "vllm",
+        "qwen3-32b",
+        provider="openai",
+        base_url="http://vllm.example:8000/v1",
+        api_key="",
+        context_window=8192,
+        enabled=True,
+    )
+    client = _make_client(storage, _make_registry(alias="vllm", model="qwen3-32b"))
+
+    resp = client.put("/v1/api/admin/model-definitions/m2", json={"base_url": ""})
+
+    assert resp.status_code == 400, resp.text
+    assert storage.get_model_definition("m2")["base_url"] == "http://vllm.example:8000/v1"
+
+
+def test_detect_is_endpoint_only_for_local_providers(
+    storage: SQLiteBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Detect button must not offer a commercial model's window for a
+    local server that happens to serve that model id — the registry loader
+    applies the same rule, so the form and the runtime agree."""
+    _seed_model_def(storage, definition_id="m1", alias="seed", model="m")
+    client = _make_client(storage, _make_registry(alias="seed", model="m"))
+    seen: dict[str, object] = {}
+
+    def fake_probe(*args: object, **kwargs: object) -> dict[str, object]:
+        seen["args"] = args
+        seen.update(kwargs)
+        return {"reachable": True, "model_found": True, "context_window": None}
+
+    monkeypatch.setattr("turnstone.core.model_registry.probe_model_endpoint", fake_probe)
+
+    resp = client.post(
+        "/v1/api/admin/model-definitions/detect",
+        json={
+            "provider": "openai-compatible",
+            "base_url": "http://vllm.example:8000/v1",
+            "model": "gpt-5.4",
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    assert seen.get("static_table") is False
+    # No window reported: the form is told what the node would run with,
+    # so the operator corrects it before the first call.
+    assert resp.json()["fallback_context_window"] == 32768
+
+    resp = client.post(
+        "/v1/api/admin/model-definitions/detect",
+        json={"provider": "openai", "base_url": "https://api.openai.com/v1", "api_key": "k"},
+    )
+    assert resp.status_code == 200, resp.text
+    assert seen.get("static_table") is True
+
+
+def test_detect_reports_fallback_only_when_reachable_and_silent(
+    storage: SQLiteBackend, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_model_def(storage, definition_id="m1", alias="seed", model="m")
+    client = _make_client(storage, _make_registry(alias="seed", model="m"))
+    outcomes = iter(
+        [
+            {"reachable": True, "model_found": True, "context_window": 262144},
+            {"reachable": False, "context_window": None, "error": "connection refused"},
+        ]
+    )
+    monkeypatch.setattr(
+        "turnstone.core.model_registry.probe_model_endpoint",
+        lambda *a, **kw: dict(next(outcomes)),
+    )
+    body = {
+        "provider": "openai-compatible",
+        "base_url": "http://vllm.example:8000/v1",
+        "model": "qwen3-32b",
+    }
+
+    detected = client.post("/v1/api/admin/model-definitions/detect", json=body).json()
+    assert detected["context_window"] == 262144
+    assert "fallback_context_window" not in detected
+
+    down = client.post("/v1/api/admin/model-definitions/detect", json=body).json()
+    assert "fallback_context_window" not in down  # transient; nothing to correct yet

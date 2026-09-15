@@ -175,7 +175,7 @@ mint failures may use it by default; set `model.auth_fail_closed = true` to
 prohibit even that fallback. A refusal is not routed through the model
 fallback chain.
 
-Dynamic token caches are encrypted in `mcp_user_tokens`, shared across nodes,
+Dynamic token caches are encrypted in `oauth_tokens`, shared across nodes,
 and memoized on each host. Unlinking a user's OIDC identity purges their
 delegated-mode rows and memo entries. `entra_app` rows belong to the shared
 `__app__` identity and are not user-deprovisioned; after client-credential
@@ -196,6 +196,23 @@ each. Environment-variable expansion is deliberately not applied, so the
 allow-list decision cannot vary by node or expand beyond the persisted
 boundary.
 
+### Anthropic workspace scoping
+
+An organization-level Anthropic API key in an organization with several
+workspaces is refused by the API until each request names the workspace it acts
+in. Set the definition's **Workspace ID** (stored as
+`capabilities.server_compat.anthropic_workspace_id`) and Turnstone sends it as
+the `anthropic-workspace-id` header on every request the alias makes: model
+turns, the Detect probe, and the doctor's connection check, including calls
+issued with a delegated credential. Workspace-scoped keys need nothing; leave the
+field empty. The value is a header, so it must be visible ASCII of at most 128
+characters with no whitespace; the field only appears for the `anthropic` and
+`anthropic-compatible` providers, the console refuses it elsewhere (including a
+provider switch that would strand a stored value), and a value that still sits
+on another provider's definition is ignored at load with a warning. Changing it
+rebuilds the alias's client on the next registry reload, and context-window
+auto-detection treats each workspace as its own endpoint.
+
 ### Responses output controls (per-model)
 
 Models whose capability table declares Responses output controls expose two
@@ -206,12 +223,11 @@ additional fields in the Models create/edit shelf:
 | Output verbosity | `verbosity` | `low`, `medium`, `high` | Controls answer length independently of reasoning effort. |
 | Reasoning mode | `reasoning_mode` | `standard`, `pro` | Selects standard or higher-compute Pro execution without changing the model ID. |
 
-An empty selection means provider default and omits the capability key. Known
-GPT-5.6 models inherit support from the built-in table without persisting
-redundant support flags. An OpenAI-compatible model pinned to the Responses API
-can opt in with the `supports_verbosity` and `supports_pro_mode` capability
-tiles. Chat Completions and non-Responses providers do not surface or submit
-these controls.
+An empty selection means provider default and omits the capability key. Known GPT-5.6 and GPT-6
+Astra models inherit support from the built-in table without persisting redundant support flags. An
+OpenAI-compatible model pinned to the Responses API can opt in with the `supports_verbosity` and
+`supports_pro_mode` capability tiles. Chat Completions and non-Responses providers do not surface or
+submit these controls.
 
 **Removed settings:** `model.name` and `model.context_window` have been removed
 from ConfigStore. Model names and context windows are now configured per-model
@@ -256,7 +272,7 @@ connection, Redis, auth secrets, server bind address). These stay in
 
 | Category | Section | Where |
 |----------|---------|-------|
-| API credentials | `[api]` | config.toml / env |
+| API credentials (CLI only) | `[api]` | config.toml / env — the server takes endpoints from model definitions |
 | Database | `[database]` | config.toml / env |
 | Auth | `[auth]` | config.toml / env |
 | Console bind | `[console]` | config.toml / env |
@@ -271,7 +287,7 @@ initialization:
 | `tools` | timeout, approval_timeout_seconds, truncation, agent_max_turns, skip_permissions, search, search_threshold, search_max_results |
 | `server` | workstream_idle_timeout, max_workstreams |
 | `cluster` | node_fan_out_limit, mcp_max_servers |
-| `mcp` | config_path, registry_url |
+| `mcp` | config_path, registry_url, oauth_allow_private_network |
 | `ratelimit` | enabled, requests_per_second, burst, trusted_proxies |
 | `health` | backend_probe_interval, backend_probe_timeout, circuit_breaker_threshold, circuit_breaker_cooldown |
 | `judge` | enabled, model, smart_approvals, confidence_threshold, max_context_ratio, timeout, parallel_evaluations, read_only_tools, output_guard, output_guard_budget_seconds, output_guard_llm, output_guard_model, output_guard_llm_timeout, redact_secrets, cancel_on_approval |
@@ -282,6 +298,12 @@ initialization:
 Settings are addressed by dotted key (e.g. `memory.relevance_k`). Each has a
 declared type (`int`, `float`, `str`, `bool`), optional `min_value`/`max_value`
 range, optional `choices` list, and an `is_secret` flag.
+
+A stored value outside a setting's range is clamped to the nearest bound when
+settings load, with a warning, so a bound tightened by an upgrade never
+silently replaces an operator's choice with the default. Values of the wrong
+type or outside a `choices` list are skipped with a warning and the default
+applies.
 
 ---
 

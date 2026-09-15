@@ -17,6 +17,7 @@ from turnstone.core.streaming_text import (
     split_inline_reasoning,
     strip_blank_edge_lines,
 )
+from turnstone.core.truncation import truncate_text
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -46,13 +47,36 @@ class UsageInfo:
 
 @dataclass(frozen=True, slots=True)
 class ProviderRequestMetrics:
-    """Non-sensitive prompt-shape metrics from one prepared provider request.
+    """Non-sensitive facts from one prepared provider request.
 
     Adapters record these only after their provider-native tool conversion is
     complete.  Payloads, headers, and credentials never leave the adapter.
     """
 
     serialized_tool_chars: int = 0
+    native_tools_enabled: bool | None = None
+
+
+def request_uses_native_tools(
+    kwargs: dict[str, Any], *, client_tool_types: tuple[str | None, ...] = ("function",)
+) -> bool:
+    """Conservatively detect server tools in the final request, including overrides.
+
+    An empty web-search configuration enables search. Unknown tool shapes also
+    prevent a caller from assuming that repeating the request has no effects.
+    ``client_tool_types`` lists the adapter's client-executed tool types; ``None``
+    includes dictionaries without a ``type`` key. Deferred loading alone does
+    not execute a tool; hosted discovery has its own server-tool declaration.
+    """
+    body = {**kwargs, **(kwargs.get("extra_body") or {})}
+    if body.get("web_search_options") is not None or body.get("mcp_servers") not in (None, []):
+        return True
+    tools = body.get("tools")
+    if tools is None:
+        return False
+    return not isinstance(tools, list) or any(
+        not isinstance(tool, dict) or tool.get("type") not in client_tool_types for tool in tools
+    )
 
 
 def serialized_tool_chars(tools: Any) -> int:
@@ -66,6 +90,31 @@ def refuse_aborted_request(cancel_ref: Any) -> None:
     """Re-check cancellation after provider-side request preparation."""
     if getattr(cancel_ref, "aborted", False):
         raise DeadlineCancelledError("cancel_ref aborted before dispatch")
+
+
+# Request headers that carry the backend credential.  Each SDK emits its own
+# from the client's key — ``x-api-key`` (Anthropic) or ``Authorization:
+# Bearer`` (OpenAI-style) — and a minted delegated credential rides
+# ``client.with_options(api_key=...)``.  Both SDKs merge ``extra_headers``
+# over their own headers case-insensitively, so a caller header of the same
+# name would silently replace the credential (even over ``with_options``):
+# the adapters refuse these names at request assembly instead.
+CREDENTIAL_HEADER_NAMES: frozenset[str] = frozenset({"x-api-key", "authorization"})
+
+
+def refuse_credential_headers(extra_headers: dict[str, str] | None) -> None:
+    """Raise ``ValueError`` when *extra_headers* names a credential header.
+
+    Every adapter calls this before its SDK call, so the credential path
+    stays ``with_options(api_key=...)`` alone.  ``ValueError`` is not a
+    retryable error name, so the request fails once, before any wire traffic.
+    """
+    for name in extra_headers or ():
+        if name.lower() in CREDENTIAL_HEADER_NAMES:
+            raise ValueError(
+                f"extra_headers must not carry the backend credential ({name!r}); "
+                "a delegated credential rides client.with_options(api_key=...)"
+            )
 
 
 @dataclass
@@ -97,6 +146,22 @@ class CompletionResult:
     # reasoning rides ``provider_blocks`` natively (Anthropic ``thinking``,
     # OpenAI Responses ``reasoning`` items) leave it empty.
     reasoning: str = ""
+
+
+class ContextWindowExceededError(RuntimeError):
+    """The model stopped because the request filled its context window.
+
+    Raised by an adapter when a SUCCESSFUL response ends with a stop reason
+    that means the context window, not the output budget, ran out
+    (Anthropic's ``model_context_window_exceeded``).  Typed and worded as the same
+    context overflow a 400 rejection produces, so every consumer of the
+    overflow predicate — the send loop's compact-and-retry arm, the
+    task_agent loop's compact-and-retry, the retry gates, the fatal
+    formatter — routes it to compaction and a fresh, complete answer
+    instead of the drain gate blessing a cut-off one as a clean turn.
+    Deliberately NOT in any provider's retryable set: re-issuing the same
+    prompt cannot help.
+    """
 
 
 class IncompleteStreamError(RuntimeError):
@@ -229,12 +294,12 @@ def transport_guarded(chunks: Iterator[StreamChunk]) -> Iterator[StreamChunk]:
     ``APIConnectionError``-wrapped request into raw iteration, so a
     mid-body wire death (connection drop, TLS record failure, read
     timeout) surfaces as a bare transport error no retry predicate
-    recognizes.  OpenAI v3's default client raises ``httpx2`` errors;
-    Anthropic, Turnstone's own HTTP clients, and the OpenAI v3 legacy-client
-    escape hatch raise ``httpx`` errors.  This wrapper is the one conversion
-    rule for both families, reusable by consumers that keep streaming
-    semantics (the interactive loop); :func:`drain_stream` applies it for
-    the single-shot lanes.
+    recognizes.  The OpenAI v3 and Anthropic v1 default clients raise
+    ``httpx2`` errors; Turnstone's own HTTP clients and the OpenAI v3
+    legacy-client escape hatch raise ``httpx`` errors.  This wrapper is
+    the one conversion rule for both families, reusable by consumers
+    that keep streaming semantics (the interactive loop);
+    :func:`drain_stream` applies it for the single-shot lanes.
 
     - A ``TransportError`` BEFORE any finish reason re-raises (chained)
       as the retryable :class:`IncompleteStreamError`.
@@ -247,7 +312,7 @@ def transport_guarded(chunks: Iterator[StreamChunk]) -> Iterator[StreamChunk]:
     """
     # Both libraries are heavyweight; keep them off this module's dataclass-
     # only import path. ``httpx`` remains Turnstone's application transport,
-    # while ``httpx2`` is the OpenAI v3 default transport.
+    # while ``httpx2`` is the OpenAI v3 and Anthropic v1 default transport.
     import httpx  # noqa: PLC0415
     import httpx2  # noqa: PLC0415
 
@@ -575,11 +640,11 @@ class ModelCapabilities:
     # Mid-conversation system messages: append ``{"role": "system"}`` to the
     # ``messages`` array (rather than editing the top-level ``system`` field) to
     # add operator-level instructions partway through a session without
-    # invalidating the cached prefix.  When False, ``system``-role messages must
-    # be hoisted into the top-level ``system`` param (the universal fallback).
-    # Available on the Claude API only (NOT Bedrock / Vertex / Foundry), on
-    # every row that sets this flag (validated header-less on claude-opus-4-8;
-    # documented wire surface); no beta header required.
+    # invalidating the cached prefix. When False, lowering folds operator turns
+    # into nonce-fenced reminders on the preceding input turn. Native Anthropic
+    # rows use inline Messages system blocks; native OpenAI Responses rows use
+    # system/developer input messages. Provider converters hoist only leading
+    # instructions on native lanes. No beta header is required.
     supports_mid_conversation_system: bool = False
     # Phase 3 reranker calibration — populated by calibrate-on-detect; read by
     # ChatSession._bm25_rerank_threshold. A non-empty rerank_scale is the
@@ -617,6 +682,25 @@ class ModelCapabilities:
     # stop_reason AND no ``message_stop``), Responses (no terminal
     # ``response.completed``/``response.incomplete`` event).
     finish_reason_optional: bool = False
+    # Preserved thinking (claude-fable-5-1 / claude-mythos-5-1): a thinking
+    # block's signature records the conversation prefix that produced it
+    # (top-level ``system``, the ``tools`` set, every earlier message), and
+    # a replayed block whose prefix has since changed fails the API's
+    # conversation check.  Organizations created on or after 2026-08-31 are
+    # enforced -- the default there is a 400 on the whole request, retried
+    # bodies fail the same way.  Older organizations only record the
+    # mismatch until a request sets the control, which opts it in.  This
+    # harness has not been audited append-only (client-side compaction
+    # alone rewrites earlier turns), and the documented production
+    # setting is an explicit choice either way, so a
+    # row with this flag sends the ``thinking-binding-controls-2026-08-01``
+    # beta and ``thinking.block_binding.prefix_mismatch_behavior=
+    # "drop_block"``: the API drops the first mismatched block and every
+    # later one, the request proceeds, and the model re-plans without that
+    # reasoning (dropped blocks are unbilled).  Wire shape verified on SDK
+    # 0.116 through a mock transport -- the control is untyped below 1.x
+    # and rides the plain ``thinking`` dict.  Never set on a compat lane.
+    thinking_prefix_bound: bool = False
 
 
 # The session effort knob is ORDINAL — snapping must respect this order.
@@ -855,9 +939,16 @@ def _join_reasoning_with_cap(parts: list[str]) -> str:
     if not parts:
         return ""
     joined = "\n".join(parts)
-    if len(joined) > MAX_REASONING_DISPLAY_CHARS:
-        return joined[:MAX_REASONING_DISPLAY_CHARS]
-    return joined
+
+    def _reasoning_marker(omitted: int, _original: int, _limit: int) -> str:
+        return f"\n… [{omitted:,} reasoning chars omitted from display]"
+
+    return truncate_text(
+        joined,
+        MAX_REASONING_DISPLAY_CHARS,
+        mode="head",
+        marker_factory=_reasoning_marker,
+    ).text
 
 
 def _lookup_capabilities(

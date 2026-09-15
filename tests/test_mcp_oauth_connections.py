@@ -31,12 +31,14 @@ from turnstone.core.mcp_oauth import (
     handle_mcp_oauth_list_connections,
     handle_mcp_oauth_revoke_connection,
 )
-from turnstone.core.oidc import OIDCConfig
-from turnstone.core.storage._sqlite import SQLiteBackend
+from turnstone.core.oauth.context import TokenCoordination, oauth_context
+from turnstone.core.oauth.oidc import OIDCConfig
 
 if TYPE_CHECKING:
     from starlette.requests import Request
     from starlette.responses import Response
+
+    from turnstone.core.storage._sqlite import SQLiteBackend
 
 
 # ---------------------------------------------------------------------------
@@ -107,13 +109,15 @@ def _build_app(
         middleware=middleware,
     )
     app.state.auth_storage = storage
-    app.state.mcp_token_store = token_store
+    oauth_context(app.state).token_store = token_store
     app.state.mcp_oauth_http_client = http_client
-    app.state.mcp_oauth_refresh_locks = {}
+    app.state.mcp_oauth_coordination = TokenCoordination()
     app.state.mcp_oauth_dcr_locks = {}
     app.state.mcp_oauth_metadata_cache = {}
     app.state.mcp_oauth_last_cleanup_monotonic = 0.0
-    app.state.oidc_config = OIDCConfig(enabled=False, redirect_base="https://testserver")
+    oauth_context(app.state).oidc_config = OIDCConfig(
+        enabled=False, redirect_base="https://testserver"
+    )
     if mcp_client is not None:
         app.state.mcp_client = mcp_client
     return app
@@ -163,6 +167,56 @@ def _seed_user_token(
         as_issuer="https://as.example.com",
         audience="https://mcp.example.com",
     )
+
+
+def test_connections_storage_projection_on_selected_backend(
+    backend: Any, http_client_mock: MagicMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exercise the real response on both CI backends, independent of SQLite fixtures."""
+    _seed_oauth_user_server(backend)
+    backend.create_mcp_server(
+        server_id="obo-id",
+        name="obo-server",
+        transport="streamable-http",
+        url="https://mcp.example.com/obo",
+        auth_type="oauth_obo",
+    )
+    store = _make_token_store(backend)
+    for user, key in (
+        ("user-1", "srv-oauth"),
+        ("user-2", "srv-oauth"),
+        ("user-1", "obo-server"),
+        ("user-1", "__model_obo__:gateway"),
+        ("user-1", "__model_app__:gateway"),
+        ("user-1", "__model_obo__:api://legacy"),
+    ):
+        _seed_user_token(store, user_id=user, server_name=key, refresh_token=None)
+    row = backend.get_oauth_token("user-1", "srv-oauth")
+    assert row is not None
+    assert row["token_key"] == "srv-oauth" and "server_name" not in row
+
+    def unexpected_decrypt(ciphertext: bytes) -> bytes:
+        pytest.fail("connections metadata decrypted a token")
+
+    monkeypatch.setattr(store.cipher, "decrypt", unexpected_decrypt)
+    app = _build_app(storage=backend, http_client=http_client_mock, token_store=store)
+    with TestClient(app) as client:
+        response = client.get("/v1/api/mcp/oauth/connections")
+    assert response.status_code == 200
+    assert response.json() == {
+        "connections": [
+            {
+                "user_id": "user-1",
+                "server_name": "srv-oauth",
+                "expires_at": "2099-12-31T00:00:00",
+                "scopes": "openid profile",
+                "as_issuer": "https://as.example.com",
+                "audience": "https://mcp.example.com",
+                "created": row["created"],
+                "last_refreshed": None,
+            }
+        ]
+    }
 
 
 def _good_as_metadata_doc(
@@ -216,14 +270,14 @@ def _drain_revoke_upstream_tasks(client: TestClient, timeout: float = 2.0) -> No
     against the upstream POST must call this helper before the
     assertion.
     """
-    from turnstone.core.mcp_oauth import _revoke_upstream_tasks
+    from turnstone.core.mcp_oauth import _upstream_revocations
 
     portal = getattr(client, "portal", None)
     if portal is None:
         return
 
     async def _drain() -> None:
-        pending = list(_revoke_upstream_tasks)
+        pending = list(_upstream_revocations(client.app.state).tasks)
         if pending:
             async with asyncio.timeout(timeout):
                 await asyncio.gather(*pending, return_exceptions=True)
@@ -232,8 +286,8 @@ def _drain_revoke_upstream_tasks(client: TestClient, timeout: float = 2.0) -> No
 
 
 @pytest.fixture
-def storage(tmp_path: Any) -> SQLiteBackend:
-    backend = SQLiteBackend(str(tmp_path / "test.db"))
+def storage(tmp_path: Any, sqlite_backend_factory) -> SQLiteBackend:
+    backend = sqlite_backend_factory(str(tmp_path / "test.db"))
     backend.create_user("user-1", "user1", "User One", "hash")
     backend.create_user("user-2", "user2", "User Two", "hash")
     return backend
@@ -731,33 +785,31 @@ class TestRevokeConnection:
         # in flight.
         assert token_store.get_user_token("user-1", "srv-oauth") is None
         # Cancel any in-flight tasks so the test client can exit cleanly.
-        from turnstone.core.mcp_oauth import _revoke_upstream_tasks
+        from turnstone.core.mcp_oauth import _upstream_revocations
 
         portal = getattr(client, "portal", None)
         if portal is not None:
-            for task in list(_revoke_upstream_tasks):
+            for task in list(_upstream_revocations(app.state).tasks):
                 portal.call(task.cancel)
 
     def test_revoke_connection_sheds_upstream_when_task_set_full(
         self, storage: SQLiteBackend, http_client_mock: MagicMock
     ) -> None:
-        """Round-2 q-2 regression: the soft cap on ``_revoke_upstream_tasks``
+        """Round-2 q-2 regression: the per-host soft cap on upstream revokes
         is the only protection against unbounded background-task pile-up
         under a coordinated mass-revoke. When the set is full, the local
         delete still runs but no upstream task is scheduled; the audit
         detail records ``upstream_revoke_outcome="shed_by_cap"`` and
         the AS endpoint is never contacted.
         """
-        from turnstone.core.mcp_oauth import (
-            _REVOKE_UPSTREAM_TASKS_MAX,
-            _revoke_upstream_tasks,
-        )
+        from turnstone.core.mcp_oauth import _REVOKE_UPSTREAM_TASKS_MAX, _upstream_revocations
 
         _seed_oauth_user_server(storage)
         token_store = _make_token_store(storage)
         _seed_user_token(token_store, refresh_token="refresh-secret")
 
         app = _build_app(storage=storage, http_client=http_client_mock, token_store=token_store)
+        revocations = _upstream_revocations(app.state)
         sentinel_event_holder: dict[str, asyncio.Event] = {}
 
         # Use ``with TestClient(...)`` so the portal stays alive — we
@@ -784,12 +836,13 @@ class TestRevokeConnection:
                 tasks: list[asyncio.Task[None]] = []
                 for _ in range(_REVOKE_UPSTREAM_TASKS_MAX):
                     t = asyncio.create_task(_wait_on_event())
-                    _revoke_upstream_tasks.add(t)
+                    revocations.tasks.add(t)
+                    t.add_done_callback(revocations.tasks.discard)
                     tasks.append(t)
                 return tasks
 
             sentinels = portal.call(_fill_task_set)
-            assert len(_revoke_upstream_tasks) >= _REVOKE_UPSTREAM_TASKS_MAX
+            assert len(revocations.tasks) >= _REVOKE_UPSTREAM_TASKS_MAX
 
             try:
                 resp = client.delete("/v1/api/mcp/oauth/connections/srv-oauth")

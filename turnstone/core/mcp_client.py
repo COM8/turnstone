@@ -53,16 +53,13 @@ from turnstone.core.mcp_http_parsers import (
     parse_www_authenticate_scope,
 )
 from turnstone.core.mcp_oauth import (
-    MintDispatchContractError,
     TokenLookupResult,
     emit_oauth_failure_audit,
     get_obo_access_token_classified,
     get_user_access_token_classified,
-    invalidate_model_mint_memo,
     is_user_scoped_auth,
-    mint_app_access_token,
-    mint_obo_access_token,
 )
+from turnstone.core.oauth.context import oauth_context
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Coroutine
@@ -696,7 +693,6 @@ class MCPClientManager:
         self._server_configs = server_configs
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
-        self._exit_stack: AsyncExitStack | None = None
 
         # Per-server state for auth_type ∈ {none, static}.  Each entry holds
         # session/owner-task/streams/catalog/capability flags for one
@@ -924,10 +920,6 @@ class MCPClientManager:
         # asserts non-None when it actually runs, so static-only callers
         # never hit it.
         self._app_state: Any = None
-        # Long-lived HTTP client created and closed on the mcp-loop. Model-token
-        # mints run on that loop and must not borrow the lifespan-loop OAuth
-        # client or pay a DNS/TLS setup on every turn.
-        self._model_auth_http_client: httpx.AsyncClient | None = None
 
         # In-memory cache of server names whose ``auth_type='oauth_user'``.
         # ``_db_servers_to_config`` strips oauth_user rows on the way into
@@ -999,6 +991,10 @@ class MCPClientManager:
         # as "Task exception was never retrieved" at GC time instead of
         # being logged where it happened.  See ``_spawn_background``.
         self._background_tasks: set[asyncio.Task[Any]] = set()
+        # Serialize prime submission with shutdown admission. The loop
+        # callback allocates the coroutine only if shutdown has not begun.
+        self._prime_submission_lock = threading.Lock()
+        self._accepting_primes = True
 
     def _ensure_static_state(self, name: str) -> StaticServerState:
         """Get or create the StaticServerState for ``name``.
@@ -1046,161 +1042,18 @@ class MCPClientManager:
             self._user_pool_eviction_task = asyncio.create_task(self._user_pool_eviction_loop())
 
     def set_app_state(self, app_state: Any) -> None:
-        """Wire the OAuth ``app.state`` into the manager.
+        """Wire host authentication state for MCP pool dispatch.
 
-        Called from the lifespan after ``initialize_mcp_crypto_state`` and
-        ``initialize_mcp_oauth_state`` have populated the token store,
-        OAuth HTTP client, metadata cache, and refresh-lock map. Required
-        before any ``auth_type='oauth_user'`` dispatch; static-only
-        deployments may leave it unset.
+        The MCP loop owns per-server coordination and presentation state.
+        Protected token operations are submitted to the host's OAuth runtime.
         """
         self._app_state = app_state
-        if self._model_auth_http_client is not None:
-            app_state.obo_http_client = self._model_auth_http_client
-
-    def mint_model_obo_token_sync(
-        self,
-        *,
-        user_id: str,
-        alias: str,
-        audience: str,
-        scopes: str = "",
-        grant_leg: str | None = None,
-        timeout: float = 20.0,
-    ) -> str | None:
-        """Resolve a per-user model-provider OBO access token synchronously.
-
-        Bridges the sync agent/model loop to :func:`mint_obo_access_token` on
-        the mcp-loop (same thread that owns the token store's asyncio locks),
-        mirroring ``call_tool_sync``.  ``alias`` is the owning model
-        definition — the mint's cache and cause records key on it — while
-        ``scopes`` and ``grant_leg`` pass through untouched: the
-        mode-specific exchange-scope request and the leg the caller's auth
-        mode pins.  Returns ``None`` on any failure — no credential, mint
-        rejected, OAuth unwired, timeout — so the model call falls back to
-        the backend's static credential.
-        """
-        if not user_id or not alias or not audience:
-            return None
-        loop = self._loop
-        if loop is None or self._app_state is None:
-            return None
-        future = asyncio.run_coroutine_threadsafe(
-            mint_obo_access_token(
-                app_state=self._app_state,
-                user_id=user_id,
-                alias=alias,
-                audience=audience,
-                scopes=scopes,
-                grant_leg=grant_leg,
-            ),
-            loop,
-        )
-        try:
-            return future.result(timeout=timeout)
-        except concurrent.futures.TimeoutError:
-            future.cancel()
-            log.warning(
-                "model obo token mint timed out user=%s alias=%s audience=%s",
-                user_id,
-                alias,
-                audience,
-            )
-            return None
-        except MintDispatchContractError:
-            # The mint's dedicated caller-contract type (scopes without the
-            # exchange leg pinned, over-length scopes) — a programming error
-            # at the dispatch site that must not be demoted to debug. Any
-            # OTHER ValueError is an ordinary mint failure and falls through
-            # to the blanket arm below.
-            log.error(
-                "model obo token mint contract violation user=%s alias=%s audience=%s",
-                user_id,
-                alias,
-                audience,
-                exc_info=True,
-            )
-            return None
-        except Exception:
-            log.debug(
-                "model obo token mint failed user=%s alias=%s audience=%s",
-                user_id,
-                alias,
-                audience,
-                exc_info=True,
-            )
-            return None
-
-    def mint_app_token_sync(
-        self, *, alias: str, audience: str, timeout: float = 20.0
-    ) -> str | None:
-        """Resolve an app-identity (client-credentials) model token synchronously.
-
-        The ``auth_mode='entra_app'`` sibling of ``mint_model_obo_token_sync``:
-        bridges to :func:`mint_app_access_token` on the mcp-loop. No user needed
-        — Turnstone's own SSO app registration is the identity; ``alias`` is
-        the owning model definition the cache and cause records key on.
-        Returns ``None`` on any failure so the model call falls back to the
-        static credential.
-        """
-        if not alias or not audience:
-            return None
-        loop = self._loop
-        if loop is None or self._app_state is None:
-            return None
-        future = asyncio.run_coroutine_threadsafe(
-            mint_app_access_token(app_state=self._app_state, alias=alias, audience=audience),
-            loop,
-        )
-        try:
-            return future.result(timeout=timeout)
-        except concurrent.futures.TimeoutError:
-            future.cancel()
-            log.warning("model app token mint timed out alias=%s audience=%s", alias, audience)
-            return None
-        except Exception:
-            log.debug(
-                "model app token mint failed alias=%s audience=%s",
-                alias,
-                audience,
-                exc_info=True,
-            )
-            return None
-
-    def invalidate_model_mint_memo_sync(
-        self,
-        *,
-        user_id: str,
-        server_prefix: str,
-        timeout: float = 5.0,
-    ) -> int:
-        """Invalidate model-token memo entries on their owning MCP loop."""
-        loop = self._loop
-        if loop is None or self._app_state is None:
-            return 0
-
-        async def _invalidate() -> int:
-            return invalidate_model_mint_memo(
-                self._app_state,
-                user_id=user_id,
-                server_prefix=server_prefix,
-            )
-
-        future = asyncio.run_coroutine_threadsafe(_invalidate(), loop)
-        try:
-            return future.result(timeout=timeout)
-        except concurrent.futures.TimeoutError:
-            future.cancel()
-            log.warning("model token memo invalidation timed out user=%s", user_id)
-            return 0
-        except Exception:
-            log.warning("model token memo invalidation failed user=%s", user_id, exc_info=True)
-            return 0
 
     # -- lifecycle -----------------------------------------------------------
 
     def start(self) -> None:
         """Launch background event loop and connect to all configured servers."""
+        self._accepting_primes = True
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._loop.run_forever, daemon=True, name="mcp-loop")
         self._thread.start()
@@ -1216,12 +1069,6 @@ class MCPClientManager:
 
     async def _connect_all(self) -> None:
         """Connect to every configured server (runs on the background loop)."""
-        self._model_auth_http_client = httpx.AsyncClient(timeout=10.0)
-        if self._app_state is not None:
-            self._app_state.obo_http_client = self._model_auth_http_client
-        self._exit_stack = AsyncExitStack()
-        await self._exit_stack.__aenter__()
-
         for name, cfg in self._server_configs.items():
             try:
                 await self._connect_one(name, cfg)
@@ -3225,26 +3072,42 @@ class MCPClientManager:
         OAuth consent — so the user's tool catalog populates immediately WITHOUT
         holding the consent redirect on a slow/unreachable MCP server.
 
-        No-op for non-``oauth_user`` servers, before the mcp-loop is running, or
-        with no token. Schedules the connect onto the mcp-loop and returns at
-        once; the per-user tool listeners deliver the catalog to live sessions
-        when the prime completes, and lazy dispatch remains the backstop.
+        No-op for non-``oauth_user`` servers, before the mcp-loop is running,
+        with no token, or once shutdown closes prime admission. Schedules the
+        connect onto the mcp-loop and returns at once; the per-user tool
+        listeners deliver the catalog to live sessions when the prime
+        completes, and lazy dispatch remains the backstop.
         """
         if server_name not in self._oauth_user_server_names:
             return
-        loop = self._loop
-        if loop is None or not access_token:
+        if self._loop is None or not access_token:
             return
         cfg = _pool_cfg_from_row(server_row)
         key = (user_id, server_name)
-        try:
-            asyncio.run_coroutine_threadsafe(
-                self._prime_user_server_logged(key, cfg, access_token, user_id, server_name),
-                loop,
-            )
-        except RuntimeError:
-            # mcp-loop is shutting down — skip; lazy dispatch is the backstop.
-            log.debug("mcp pool prime skipped: loop closed user=%s server=%s", user_id, server_name)
+        self._submit_prime(
+            lambda: self._prime_user_server_logged(key, cfg, access_token, user_id, server_name),
+            f"pool prime user={user_id} server={server_name}",
+        )
+
+    def _submit_prime(self, factory: Callable[[], Coroutine[Any, Any, None]], label: str) -> None:
+        """Admit a prime before shutdown and track it on the owning loop."""
+
+        def spawn() -> None:
+            if not self._accepting_primes:
+                log.debug("MCP %s skipped: shutting down", label)
+                return
+            self._spawn_background(factory(), label)
+
+        with self._prime_submission_lock:
+            loop = self._loop
+            if loop is None or not self._accepting_primes:
+                log.debug("MCP %s skipped: shutting down", label)
+                return
+            try:
+                loop.call_soon_threadsafe(spawn)
+            except RuntimeError:
+                # No coroutine was allocated; lazy dispatch is the backstop.
+                log.debug("MCP %s skipped: loop closed", label)
 
     async def _prime_user_server_logged(
         self,
@@ -3262,7 +3125,7 @@ class MCPClientManager:
         try:
             count = await self._prime_user_server(key, cfg, access_token)
             log.info("mcp pool primed user=%s server=%s tools=%d", user_id, server_name, count)
-        except Exception:
+        except (Exception, BaseExceptionGroup):
             log.warning(
                 "mcp pool prime failed user=%s server=%s",
                 user_id,
@@ -3289,13 +3152,7 @@ class MCPClientManager:
             return  # no pool-backed servers — nothing to prime (no set allocation)
         if self._app_state is None or self._storage is None:
             return
-        # run_coroutine_threadsafe keeps the task referenced by the loop while
-        # it runs, so no strong-ref bookkeeping is needed here.
-        try:
-            asyncio.run_coroutine_threadsafe(self._prime_user_pools(user_id), self._loop)
-        except RuntimeError:
-            # mcp-loop is shutting down — skip; lazy dispatch is the backstop.
-            log.debug("mcp pool prime skipped: loop closed user=%s", user_id)
+        self._submit_prime(lambda: self._prime_user_pools(user_id), f"pool prime user={user_id}")
 
     async def _prime_user_pools(self, user_id: str) -> None:
         """Warm THIS user's pool-backed servers — oauth_user AND oauth_obo (runs on the mcp-loop).
@@ -3316,7 +3173,7 @@ class MCPClientManager:
         under ``_PRIME_MAX_CONCURRENCY`` so one slow/unreachable upstream can't
         stall the rest.
         """
-        token_store = getattr(self._app_state, "mcp_token_store", None)
+        token_store = oauth_context(self._app_state).token_store
         if token_store is None:
             return
         sem = asyncio.Semaphore(_PRIME_MAX_CONCURRENCY)
@@ -3406,7 +3263,7 @@ class MCPClientManager:
                             user_id,
                             server_name,
                         )
-                    except Exception as exc:
+                    except (Exception, BaseExceptionGroup) as exc:
                         # Record the discovery failure so it is visible via
                         # THIS user's server status (and their tool_search
                         # unavailable-server advisory) instead of being
@@ -3445,7 +3302,7 @@ class MCPClientManager:
             observed_obo = {
                 name: self._observed_pool_session(user_id, name) for name in self._obo_server_names
             }
-            issuer = str(getattr(getattr(self._app_state, "oidc_config", None), "issuer", "") or "")
+            issuer = str(getattr(oauth_context(self._app_state).oidc_config, "issuer", "") or "")
             has_credential = False
             if issuer:
                 try:
@@ -5505,6 +5362,8 @@ class MCPClientManager:
 
     def shutdown(self) -> None:
         """Close all MCP sessions and stop the background loop."""
+        with self._prime_submission_lock:
+            self._accepting_primes = False
         # Cancel tracked background tasks (catalog refreshes etc.) FIRST —
         # they are pure auxiliaries, and draining them up front means the
         # stack teardown below can't race an in-flight refresh.  Submitted
@@ -5648,28 +5507,6 @@ class MCPClientManager:
                 future.result(timeout=12)
             except Exception:
                 log.debug("Error closing MCP sessions", exc_info=True)
-
-        # Close legacy shared stack (if any resources were registered on it)
-        if self._loop and self._exit_stack:
-            future = asyncio.run_coroutine_threadsafe(self._exit_stack.aclose(), self._loop)
-            try:
-                future.result(timeout=10)
-            except Exception:
-                log.debug("Error closing MCP exit stack", exc_info=True)
-
-        if self._loop and self._model_auth_http_client is not None:
-            mint_client = self._model_auth_http_client
-            future = asyncio.run_coroutine_threadsafe(mint_client.aclose(), self._loop)
-            try:
-                future.result(timeout=10)
-            except Exception:
-                log.debug("Error closing model-auth HTTP client", exc_info=True)
-            if (
-                self._app_state is not None
-                and getattr(self._app_state, "obo_http_client", None) is mint_client
-            ):
-                self._app_state.obo_http_client = None
-            self._model_auth_http_client = None
 
         if self._loop:
             self._loop.call_soon_threadsafe(self._loop.stop)
@@ -7034,7 +6871,8 @@ class MCPClientManager:
         recorded where it is observed.
         """
         cfg = self._server_configs.get(server_name)
-        if not cfg or self._loop is None:
+        loop = self._loop
+        if not cfg or loop is None:
             raise RuntimeError(f"MCP server '{server_name}' is not connected")
 
         async def _reconnect_for_dispatch() -> Any:
@@ -7046,7 +6884,12 @@ class MCPClientManager:
         # A fresh coroutine/task per attempt: a timed-out attempt is cancelled
         # below, and the next dispatch starts clean instead of re-entering a
         # half-cancelled anyio scope.
-        reconnect_future = asyncio.run_coroutine_threadsafe(_reconnect_for_dispatch(), self._loop)
+        coro = _reconnect_for_dispatch()
+        try:
+            reconnect_future = asyncio.run_coroutine_threadsafe(coro, loop)
+        except RuntimeError as exc:
+            coro.close()
+            raise RuntimeError(f"MCP server '{server_name}' reconnect failed: {exc}") from None
         try:
             session = reconnect_future.result(timeout=self._STATIC_RECONNECT_CALLER_TIMEOUT_S)
         except concurrent.futures.TimeoutError:
@@ -7085,7 +6928,7 @@ class MCPClientManager:
                     exc_info=True,
                 )
 
-        self._loop.call_soon_threadsafe(_schedule_refresh)
+        loop.call_soon_threadsafe(_schedule_refresh)
         return session
 
     def _record_and_evict_on_dead_transport(self, server_name: str, exc: BaseException) -> None:
@@ -7205,12 +7048,15 @@ class MCPClientManager:
             self._static_session_op(server_name, session.call_tool(original_name, arguments)),
             self._loop,
         )
+        # exception() waits without raising the operation's own TimeoutError.
+        # Only expiry of the caller's wait is neutral for server health.
         try:
-            result = future.result(timeout=timeout)
+            future.exception(timeout=timeout)
         except concurrent.futures.TimeoutError:
             future.cancel()
-            self._cb_record_failure(server_name)
             raise TimeoutError(f"MCP tool call timed out after {timeout}s") from None
+        try:
+            result = future.result()
         except Exception as exc:
             self._record_and_evict_on_dead_transport(server_name, exc)
             raise
@@ -7613,12 +7459,14 @@ class MCPClientManager:
             ),
             self._loop,
         )
+        # Async dispatch accounts for operation failures; local expiry can
+        # mean waiting for the pool lock without ever contacting the server.
         try:
-            return future.result(timeout=timeout)
+            future.exception(timeout=timeout)
         except concurrent.futures.TimeoutError:
             future.cancel()
-            self._cb_record_failure(server_name)
             raise TimeoutError(f"MCP tool call timed out after {original_timeout}s") from None
+        return future.result()
 
     def _dispatch_pool_resource_sync(
         self,
@@ -7705,11 +7553,11 @@ class MCPClientManager:
             self._loop,
         )
         try:
-            return future.result(timeout=timeout)
+            future.exception(timeout=timeout)
         except concurrent.futures.TimeoutError:
             future.cancel()
-            self._cb_record_failure(server_name)
             raise TimeoutError(f"MCP resource read timed out after {original_timeout}s") from None
+        return future.result()
 
     def _dispatch_pool_prompt_sync(
         self,
@@ -7800,13 +7648,13 @@ class MCPClientManager:
             self._loop,
         )
         try:
-            return future.result(timeout=timeout)
+            future.exception(timeout=timeout)
         except concurrent.futures.TimeoutError:
             future.cancel()
-            self._cb_record_failure(server_name)
             raise TimeoutError(
                 f"MCP prompt retrieval timed out after {original_timeout}s"
             ) from None
+        return future.result()
 
     async def _dispatch_pool(
         self,
@@ -7896,6 +7744,10 @@ class MCPClientManager:
                 original_name=original_name,
                 arguments=arguments,
             )
+        except asyncio.CancelledError:
+            # A cancelled lock waiter has not owned this carrier; it may
+            # describe the active caller's auth failure. Never retry or evict.
+            raise
         except BaseException as exc:
             classification = self._classify_failure(exc, capture=capture)
             if classification == "auth_401":
@@ -8034,6 +7886,9 @@ class MCPClientManager:
                 access_token=access_token,
                 sdk_call=lambda s: s.read_resource(uri),
             )
+        except asyncio.CancelledError:
+            # Cancellation precedes shared-carrier auth handling; see _dispatch_pool.
+            raise
         except BaseException as exc:
             classification = self._classify_failure(exc, capture=capture)
             if classification == "auth_401":
@@ -8157,6 +8012,9 @@ class MCPClientManager:
                 access_token=access_token,
                 sdk_call=lambda s: s.get_prompt(original_name, arguments=arguments),
             )
+        except asyncio.CancelledError:
+            # Cancellation precedes shared-carrier auth handling; see _dispatch_pool.
+            raise
         except BaseException as exc:
             classification = self._classify_failure(exc, capture=capture)
             if classification == "auth_401":
@@ -8332,7 +8190,7 @@ class MCPClientManager:
         Transient refresh failures and decrypt failures keep the
         catalog: access still exists.
         """
-        if getattr(self._app_state, "mcp_token_store", None) is None:
+        if self._app_state is None or oauth_context(self._app_state).token_store is None:
             return False
         if self._storage is None:
             return False
@@ -8868,11 +8726,12 @@ class MCPClientManager:
             self._static_session_op(server_name, session.read_resource(uri)), self._loop
         )
         try:
-            result = future.result(timeout=timeout)
+            future.exception(timeout=timeout)
         except concurrent.futures.TimeoutError:
             future.cancel()
-            self._cb_record_failure(server_name)
             raise TimeoutError(f"MCP resource read timed out after {timeout}s") from None
+        try:
+            result = future.result()
         except Exception as exc:
             self._record_and_evict_on_dead_transport(server_name, exc)
             raise
@@ -8965,11 +8824,12 @@ class MCPClientManager:
             self._loop,
         )
         try:
-            result = future.result(timeout=timeout)
+            future.exception(timeout=timeout)
         except concurrent.futures.TimeoutError:
             future.cancel()
-            self._cb_record_failure(server_name)
             raise TimeoutError(f"MCP prompt retrieval timed out after {timeout}s") from None
+        try:
+            result = future.result()
         except Exception as exc:
             self._record_and_evict_on_dead_transport(server_name, exc)
             raise
@@ -8990,7 +8850,8 @@ class MCPClientManager:
         the future. Best-effort: a closed loop or scheduling failure
         logs at info level; never raises.
         """
-        if self._loop is None:
+        loop = self._loop
+        if loop is None:
             return
         key = (user_id, server_name)
 
@@ -9006,12 +8867,14 @@ class MCPClientManager:
                 f"revocation catalog drop for '{server_name}'",
             )
 
+        coro = _spawn_tracked()
         try:
             # Locked: an in-flight connect completing its discovery
             # after an unserialized drop would republish (resurrect)
             # the revoked catalog with nothing left to clear it.
-            asyncio.run_coroutine_threadsafe(_spawn_tracked(), self._loop)
+            asyncio.run_coroutine_threadsafe(coro, loop)
         except RuntimeError as exc:
+            coro.close()
             log.info(
                 "mcp_pool.evict_user_session_failed server=%s user=%s error=%s",
                 server_name,
@@ -9467,21 +9330,27 @@ def _db_servers_to_config(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any
 def load_mcp_config(
     config_path: str | None = None,
     storage: Any = None,
+    *,
+    db_rows: list[dict[str, Any]] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Load MCP server configurations.
 
     Sources (first match wins):
 
-    1. DB ``mcp_servers`` table (if *storage* provided and has enabled rows).
+    1. Enabled DB rows supplied in *db_rows* or read from *storage*.
     2. Explicit *config_path* (standard MCP JSON format).
     3. ``[mcp.servers.*]`` sections in ``config.toml``.
+
+    Supplying *db_rows* reuses an existing snapshot without reading *storage*.
+    An empty list permits file fallback; nonempty pool-only rows resolve to
+    an empty static config without falling back to files.
 
     Returns an empty dict if nothing is configured.
     """
     # 1. Database
-    if storage is not None:
+    if db_rows is not None or storage is not None:
         try:
-            rows = storage.list_mcp_servers(enabled_only=True)
+            rows = db_rows if db_rows is not None else storage.list_mcp_servers(enabled_only=True)
             if rows:
                 servers = _db_servers_to_config(rows)
                 log.info("Loaded MCP config from database (%d server(s))", len(servers))
@@ -9524,14 +9393,12 @@ def create_mcp_client(
     config_path: str | None = None,
     *,
     storage: Any = None,
-    required: bool = False,
+    user_token_sweep: bool = True,
 ) -> MCPClientManager | None:
     """Create and start an MCP client manager.
 
     Returns *None* if nothing is configured — no static servers from any
-    source AND no pool-backed (``oauth_user``/``oauth_obo``) DB rows — unless
-    ``required`` is true. Dynamic model authentication uses an empty-config
-    manager solely for its mint loop and therefore sets ``required``.
+    source AND no pool-backed (``oauth_user``/``oauth_obo``) DB rows.
     Pool-backed rows alone construct an empty-config manager: their
     connections form lazily per user, so they contribute nothing to the
     static *servers* dict, but the host still needs a running manager
@@ -9539,8 +9406,14 @@ def create_mcp_client(
     installs left the host managerless after every restart — no pools,
     no MCP — until the next admin MCP write or reload fan-out happened
     to lazy-construct one.)
+
+    Set ``user_token_sweep=False`` for hosts such as the CLI that must not
+    maintain web users' grants in the background. This disables the sweep
+    before the manager starts, without changing the configured node cadence.
     """
-    # Check DB first to know which servers are DB-managed
+    # Share one enabled-row snapshot between ownership and config resolution.
+    # An empty snapshot after a failed read follows file fallback without retrying.
+    rows: list[dict[str, Any]] = []
     db_names: set[str] = set()
     oauth_user_names: set[str] = set()
     obo_names: set[str] = set()
@@ -9556,8 +9429,8 @@ def create_mcp_client(
         except Exception:
             log.warning("Failed to load DB-managed MCP servers", exc_info=True)
 
-    servers = load_mcp_config(config_path, storage=storage)
-    if not required and not servers and not oauth_user_names and not obo_names:
+    servers = load_mcp_config(config_path, storage=storage, db_rows=rows)
+    if not servers and not oauth_user_names and not obo_names:
         return None
 
     mgr = MCPClientManager(servers)
@@ -9565,5 +9438,7 @@ def create_mcp_client(
     mgr._db_managed = {name for name in servers if name in db_names}
     mgr._oauth_user_server_names = oauth_user_names
     mgr._obo_server_names = obo_names
+    if not user_token_sweep:
+        mgr._user_token_sweep_s = 0.0
     mgr.start()
     return mgr
